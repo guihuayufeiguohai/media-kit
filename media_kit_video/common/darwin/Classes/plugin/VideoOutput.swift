@@ -171,6 +171,58 @@ public class VideoOutput: NSObject {
     private var pendingView: VideoLayerView?
   #endif
 
+  // ---- 前后台渲染挂起 ----
+  //
+  // iOS 在 App 停用/进入后台后会拒绝 Metal command buffer 提交
+  // (`MTLCommandBufferErrorNotPermitted`)。MoltenVK 把它当 fatal，把 VkDevice
+  // 和 VkPhysicalDevice **一起**永久标记 lost —— 回前台也救不回来，表现为
+  // 「声音在播、画面永久卡死、只能重启 App」。
+  //
+  // 所以必须在**停用**阶段（willResignActive）就停止调用
+  // `mpv_render_context_render`，而不是等 didEnterBackground —— 后者触发时
+  // 系统已经开始限制 Metal，再停就已经有一发提交出去了。
+  //
+  // 注意：MetalLayerPresenter 自己也有 suspended，但它只挡住 present（画到
+  // CAMetalLayer），挡不住 texture.render 里的 mpv_render_context_render。
+  // 真正的提交源头在这里。
+  private let suspendLock = NSLock()
+  private var suspended = false
+
+  private var isSuspended: Bool {
+    suspendLock.lock()
+    defer { suspendLock.unlock() }
+    return suspended
+  }
+
+  private func setSuspended(_ value: Bool) {
+    suspendLock.lock()
+    let changed = suspended != value
+    suspended = value
+    suspendLock.unlock()
+
+    guard changed else { return }
+    NSLog("[Render] \(value ? "suspended (no more mpv_render_context_render)" : "resumed")")
+
+    if !value {
+      // 后台停一分钟可能一个 pending callback 都没有，恢复后必须主动踢一次，
+      // 否则 Worker 空转，mpv 的 "render() not being called" watchdog 会刷屏。
+      updateCallback()
+    }
+  }
+
+  #if os(iOS)
+    @objc private func applicationWillResignActive() {
+      setSuspended(true)
+    }
+
+    @objc private func applicationDidBecomeActive() {
+      // didBecomeActive 时 Metal layer 可能刚 re-attach，留一点余量再恢复。
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        self?.setSuspended(false)
+      }
+    }
+  #endif
+
   /// The sink actually in use. Native is the final arbiter: Dart may ask for
   /// `.metalLayer` and still get `.texture` (iOS 15, Vulkan unavailable, C1).
   public var mode: VideoOutputMode { presenter?.mode ?? .texture }
@@ -202,6 +254,9 @@ public class VideoOutput: NSObject {
   }
 
   deinit {
+    #if os(iOS)
+      NotificationCenter.default.removeObserver(self)
+    #endif
     worker.cancel()
 
     disposed = true
@@ -375,6 +430,25 @@ public class VideoOutput: NSObject {
         }
       #endif
     }
+
+    #if os(iOS)
+      // 用 willResignActive / didBecomeActive，而不是
+      // willEnterForeground / didEnterBackground：
+      //   - 挂起必须早于系统限制 Metal（停用通知到真正受限之间有一段窗口）；
+      //   - 恢复必须晚于 Metal layer re-attach（didBecomeActive 之后）。
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(applicationWillResignActive),
+        name: UIApplication.willResignActiveNotification,
+        object: nil
+      )
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(applicationDidBecomeActive),
+        name: UIApplication.didBecomeActiveNotification,
+        object: nil
+      )
+    #endif
   }
 
   #if os(iOS)
@@ -405,6 +479,12 @@ public class VideoOutput: NSObject {
   }
 
   private func _updateCallback() {
+    // 挂起期间绝不调用 mpv_render_context_render：后台提交的 command buffer
+    // 会被 Metal 拒绝，MoltenVK 随即永久标记 VkDevice lost。
+    if isSuspended {
+      return
+    }
+
     let size = videoSize
 
     if size.width == 0 || size.height == 0 {
