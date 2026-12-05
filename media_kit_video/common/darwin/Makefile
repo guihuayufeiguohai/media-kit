@@ -14,8 +14,8 @@ all: ${HEADERS_DESTDIR_ESCAPED}/mpv/*.h
 # the same source and installs exactly the headers libmpv was compiled with.
 #
 # Bundle layout: ./include/mpv/{client,render,render_gl,render_vk,stream_cb}.h
-MPV_BUNDLE_VERSION=v0.1.0-vulkan.17
-MPV_BUNDLE_SHA256SUM=5f8ff99941f0fb374fbfdd15e291e0235aa25bc72b357538fcf90b255e367dd9
+MPV_BUNDLE_VERSION=v0.1.0-vulkan.18
+MPV_BUNDLE_SHA256SUM=700c111a15f5403afcf82f7ab097f45bc5251a5f021e04f2a35ade5c6eae55ee
 MPV_BUNDLE_PATH=guihuayufeiguohai/libmpv-darwin-build-upgrade/releases/download/${MPV_BUNDLE_VERSION}/vulkan-bundle-ios-arm64.tar.gz
 
 # Direct github.com comes FIRST on purpose. Release assets are served by
