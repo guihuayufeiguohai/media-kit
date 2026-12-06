@@ -410,18 +410,10 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
         'no',
         waitForInitialization: false,
       );
-      // mpv restarts the video chain asynchronously after an UPDATE_HWDEC
-      // option change and queues an exact seek to the current position as part
-      // of it. Restoring hwdec before that seek has run creates the new
-      // VideoToolbox session at a non-keyframe: every frame then fails with
-      // -12909 until the retry budget is spent and mpv settles on software --
-      // the exact state this method exists to leave.
-      //
-      // Measured in the field: the two property writes landed 1ms apart, mpv
-      // queued its seek 82ms later and finished it 56ms after that. When the
-      // seek won the race the recovery worked; when it lost, the session was
-      // rebuilt on a P-frame and never came back.
-      await _waitForDecoderRestart(platform);
+      // 0013 (vd_lavc grace window) absorbs the -12909 frames between the
+      // rebuild and mpv's queued exact seek, so the two toggles no longer need
+      // a hand-inserted delay: the errors are no longer counted as hardware
+      // failures and the seek gets to run.
       await platform.setProperty(
         'hwdec',
         hwdec,
@@ -431,26 +423,6 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
       debugPrint('media_kit: hardware decoder recovery failed: $exception');
     } finally {
       _recoveringHardwareDecoder = false;
-    }
-  }
-
-  /// Waits until mpv's post-reinit seek has been queued and has finished.
-  ///
-  /// `seeking` is only true while the seek actually runs, and mpv queues it
-  /// tens of milliseconds after the property change, so a single read answers
-  /// nothing: give it 160ms to issue the seek, then poll until it is done.
-  /// Capped so a stream that never reports `seeking` cannot stall the
-  /// recovery.
-  Future<void> _waitForDecoderRestart(NativePlayer platform) async {
-    await Future<void>.delayed(const Duration(milliseconds: 160));
-    for (var attempt = 0; attempt < 12; attempt++) {
-      try {
-        final seeking = await platform.getProperty('seeking');
-        if (seeking != 'yes' && seeking != 'true') return;
-      } catch (_) {
-        return;
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 25));
     }
   }
 
