@@ -64,6 +64,13 @@ ${HEADERS_DESTDIR_ESCAPED}/mpv/*.h: .cache/headers/bundle.tar.gz
 	# Wipe the destination first: an earlier run may have copied the full
 	# Vulkan tree in, and leftover platform headers would still be picked up
 	# by source_files and pulled into the umbrella.
+	#
+	# chmod first: the bundle stores every header as 0555, and `cp` onto an
+	# existing read-only file fails with "cp: .../render.h: Permission
+	# denied", aborting the whole build on the second run. The destination
+	# keeps its mode from the previous copy, so it has to be made writable
+	# before the overwrite, not after.
+	chmod -R u+w ${HEADERS_DESTDIR_ESCAPED} 2>/dev/null || true
 	rm -rf ${HEADERS_DESTDIR_ESCAPED}/vulkan ${HEADERS_DESTDIR_ESCAPED}/vk_video
 	mkdir -p ${HEADERS_DESTDIR_ESCAPED}/mpv ${HEADERS_DESTDIR_ESCAPED}/vulkan ${HEADERS_DESTDIR_ESCAPED}/vk_video
 	cp .cache/headers/extract/include/mpv/*.h ${HEADERS_DESTDIR_ESCAPED}/mpv/
