@@ -611,6 +611,12 @@ static void OnMpvRenderUpdate(void *ctx) {
   uint64_t flags = mpv_render_context_update(_rc);
   if (!(flags & MPV_RENDER_UPDATE_FRAME)) return NO;
 
+  // Render gate: the update above keeps mpv's watchdog fed; do not actually
+  // render the first frame until the Metal layer is attached and the target
+  // colour space has landed. Rendering before that is what produced the
+  // "first frame in the wrong SDR container / torn DV P7 FEL frame" symptom.
+  if (!_layerReady) return NO;
+
   int slotIndex = _writeSlot;
   Slot &slot = _slots[slotIndex];
 

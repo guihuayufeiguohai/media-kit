@@ -163,6 +163,9 @@ public class VideoOutput: NSObject {
   private var height: Int64?
   private var texture: ResizableTextureProtocol!
   private var presenter: VideoFramePresenter!
+  #if os(iOS)
+    private var vkTexture: TextureVK?
+  #endif
   private var currentSize: CGSize = CGSize.zero
   private var disposed: Bool = false
   #if os(iOS)
@@ -299,8 +302,8 @@ public class VideoOutput: NSObject {
       let halfFloat = wantsLayer && (requestedPixelFormat16F || requestedEDR)
 
       // Kept out here so the sink selection below can tell "Vulkan is
-      // available" apart from "we fell back to TextureSW".
-      var vkTexture: TextureVK?
+      // available" apart from "we fell back to TextureSW". `vkTexture` is now
+      // a member so the render loop can write layerReady.
     #endif
 
     if enableHardwareAcceleration {
@@ -502,6 +505,13 @@ public class VideoOutput: NSObject {
       return
     }
 
+    // Render gate: only let mpv render once the layer sink is ready (attached
+    // + target landed). `texture.render` still runs -- its internal
+    // mpv_render_context_update keeps the watchdog fed; the gate lives inside
+    // MKVulkanRenderer.render and only suppresses mpv_render_context_render.
+    #if os(iOS)
+      vkTexture?.layerReady = (presenter as? MetalLayerPresenter)?.isReady ?? true
+    #endif
     texture.render(size)
     // The sink is the only thing that differs between texture and layer mode.
     // `render` above always runs, so mpv's "render() not being called" watchdog

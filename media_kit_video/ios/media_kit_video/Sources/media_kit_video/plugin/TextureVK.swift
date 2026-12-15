@@ -99,6 +99,14 @@ public class TextureVK: NSObject, FlutterTexture, ResizableTextureProtocol {
     _ = renderer.render()
   }
 
+  /// Render gate passthrough: VideoOutput sets this every frame from
+  /// MetalLayerPresenter.isReady so MKVulkanRenderer can skip rendering the
+  /// first frame until the Metal layer is attached + target has landed.
+  public var layerReady: Bool {
+    get { renderer.layerReady }
+    set { renderer.layerReady = newValue }
+  }
+
   public var backendDescription: String {
     renderer.backendDescription
   }

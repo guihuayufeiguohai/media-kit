@@ -56,6 +56,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Renders one frame. Returns YES when a new frame is ready for Flutter.
 - (BOOL)render;
 
+/// Render gate, written every frame by VideoOutput (via TextureVK) from
+/// MetalLayerPresenter.isReady. When NO, -render still calls
+/// mpv_render_context_update() to keep mpv's watchdog fed, but skips
+/// mpv_render_context_render() so the first frame is only rendered after the
+/// Metal layer is attached and the target colour space has landed.
+@property(nonatomic) BOOL layerReady;
+
 /// Latest completed frame, +1 retained (Flutter consumes the reference).
 /// NULL when no frame is ready yet.
 - (nullable CVPixelBufferRef)copyPixelBuffer CF_RETURNS_RETAINED;

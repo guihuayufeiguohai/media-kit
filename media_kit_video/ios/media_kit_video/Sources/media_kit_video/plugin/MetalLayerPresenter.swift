@@ -990,6 +990,15 @@ import UIKit
       applyVideoTarget(for: .sdr, sourceIsHDR: isHDRSource)
     }
 
+    /// Render gate for VideoOutput: true once the Metal layer is attached AND
+    /// the target colour space has landed. Read from VideoOutput's worker
+    /// thread every frame; must go through stateLock.
+    var isReady: Bool {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return view != nil && targetLanded
+    }
+
     /// Runs on Worker, before a frame is handed to the present queue. True when
     /// this frame must not be shown.
     ///
