@@ -17,6 +17,7 @@ import 'tests/08.screenshot.dart';
 import 'tests/09.seamless.dart';
 import 'tests/10.programmatic_fullscreen.dart';
 import 'tests/11.video_view_parameters.dart';
+import 'tests/12.diagnostics.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -242,6 +243,22 @@ class PrimaryScreen extends StatelessWidget {
               Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (context) => const VideoViewParametersScreen(),
+                ),
+              );
+            },
+          ),
+          ListTile(
+            title: const Text(
+              'diagnostics.dart',
+              style: TextStyle(fontSize: 14.0),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: const Text('vo / hwdec / DV profile / dropped frames'),
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (context) => const DiagnosticsScreen(),
                 ),
               );
             },
