@@ -1,14 +1,152 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
-void main() {
+/// Global log sink: writes to `<documents>/media_kit_simple.log` and can be
+/// shared from the player screen.
+final LogWriter log = LogWriter();
+
+/// UI frame statistics (build/raster spans) so navigation & playback jank can
+/// be correlated with the mpv log.
+final FrameStats frameStats = FrameStats();
+
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  await log.start();
+  SchedulerBinding.instance.addTimingsCallback(frameStats.add);
+  Timer.periodic(const Duration(seconds: 1), (_) {
+    final summary = frameStats.take();
+    if (summary.isNotEmpty) {
+      log.write('ui $summary');
+    }
+  });
   runApp(const SimpleApp());
+}
+
+class LogWriter {
+  IOSink? _sink;
+  String path = '';
+  int _bytes = 0;
+
+  static const int maxBytes = 16 * 1024 * 1024;
+
+  Future<void> start() async {
+    try {
+      final directory = await getApplicationDocumentsDirectory();
+      final file = File('${directory.path}/media_kit_simple.log');
+      if (await file.exists()) {
+        final previous = File(
+          '${directory.path}/media_kit_simple.previous.log',
+        );
+        if (await previous.exists()) {
+          await previous.delete();
+        }
+        await file.rename(previous.path);
+      }
+      _sink = file.openWrite();
+      path = file.path;
+      write('=== media_kit_simple log start ===');
+      write(
+        'platform=${Platform.operatingSystem} '
+        '${Platform.operatingSystemVersion}',
+      );
+    } catch (error) {
+      debugPrint('log start failed: $error');
+    }
+  }
+
+  void write(String line) {
+    if (_bytes > maxBytes) {
+      return;
+    }
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    final ss = now.second.toString().padLeft(2, '0');
+    final ms = now.millisecond.toString().padLeft(3, '0');
+    final timestamp = '$hh:$mm:$ss.$ms';
+    final text = '$timestamp $line';
+    _bytes += text.length + 1;
+    _sink?.writeln(text);
+    debugPrint(text);
+  }
+
+  Future<void> flush() async {
+    try {
+      await _sink?.flush();
+    } catch (_) {}
+  }
+
+  Future<String> read() async {
+    await flush();
+    try {
+      final file = File(path);
+      if (!await file.exists()) {
+        return '';
+      }
+      final length = await file.length();
+      const limit = 2 * 1024 * 1024;
+      final start = length > limit ? length - limit : 0;
+      final handle = await file.open();
+      try {
+        await handle.setPosition(start);
+        final bytes = await handle.read(length - start);
+        return String.fromCharCodes(bytes);
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      return 'log read failed: $error';
+    }
+  }
+}
+
+class FrameStats {
+  int frames = 0;
+  int slow = 0;
+  int worstBuildUs = 0;
+  int worstRasterUs = 0;
+  int worstTotalUs = 0;
+
+  void add(List<FrameTiming> timings) {
+    for (final timing in timings) {
+      frames++;
+      final build = timing.buildDuration.inMicroseconds;
+      final raster = timing.rasterDuration.inMicroseconds;
+      final total = timing.totalSpan.inMicroseconds;
+      if (total > 16667) {
+        slow++;
+      }
+      worstBuildUs = math.max(worstBuildUs, build);
+      worstRasterUs = math.max(worstRasterUs, raster);
+      worstTotalUs = math.max(worstTotalUs, total);
+    }
+  }
+
+  String take() {
+    if (frames == 0) {
+      return '';
+    }
+    int ms(int us) => (us / 1000).round();
+    final summary =
+        'frames=$frames slow=$slow worst(build=${ms(worstBuildUs)}ms '
+        'raster=${ms(worstRasterUs)}ms total=${ms(worstTotalUs)}ms)';
+    frames = 0;
+    slow = 0;
+    worstBuildUs = 0;
+    worstRasterUs = 0;
+    worstTotalUs = 0;
+    return summary;
+  }
 }
 
 class SimpleApp extends StatelessWidget {
@@ -37,9 +175,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> import() async {
     final result = await FilePicker.pickFiles(type: FileType.any);
-    if (result == null || result.files.isEmpty) return;
+    if (result == null || result.files.isEmpty) {
+      return;
+    }
     final path = result.files.first.path;
-    if (path == null) return;
+    if (path == null) {
+      return;
+    }
+    log.write('import path=$path');
     setState(() => files.insert(0, path));
     open(path);
   }
@@ -50,10 +193,34 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> export() async {
+    await log.flush();
+    final file = File(log.path);
+    if (!await file.exists()) {
+      return;
+    }
+    await SharePlus.instance.share(
+      ShareParams(
+        files: [XFile(log.path, mimeType: 'text/plain')],
+        subject: 'media_kit_simple log',
+        text: 'media_kit_simple playback log',
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('最小播放器')),
+      appBar: AppBar(
+        title: const Text('最小播放器'),
+        actions: [
+          IconButton(
+            onPressed: export,
+            tooltip: '导出日志',
+            icon: const Icon(Icons.ios_share),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: import,
         icon: const Icon(Icons.video_file),
@@ -96,7 +263,9 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
-  late final Player player = Player();
+  late final Player player = Player(
+    configuration: const PlayerConfiguration(logLevel: MPVLogLevel.debug),
+  );
   late final VideoController controller = VideoController(
     player,
     configuration: const VideoControllerConfiguration(
@@ -105,6 +274,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   );
 
   final Map<String, String> stats = {};
+  final List<StreamSubscription> subscriptions = [];
   Timer? timer;
 
   static const keys = [
@@ -114,43 +284,101 @@ class _PlayerScreenState extends State<PlayerScreen> {
     'video-params/pixelformat',
     'width',
     'height',
+    'container-fps',
     'estimated-vf-fps',
     'decoder-frame-drop-count',
+    'frame-drop-count',
+    'mistimed-frame-count',
   ];
 
-  Future<void> poll() async {
+  Future<Map<String, String>> poll() async {
+    final result = <String, String>{};
     final platform = player.platform;
-    if (platform is! NativePlayer) return;
-    final next = <String, String>{};
+    if (platform is! NativePlayer) {
+      return result;
+    }
     for (final key in keys) {
       try {
-        next[key] = (await platform.getProperty(
+        result[key] = (await platform.getProperty(
           key,
           waitForInitialization: false,
         ))
             .trim();
       } catch (_) {
-        next[key] = '';
+        result[key] = '';
       }
     }
-    if (!mounted) return;
+    return result;
+  }
+
+  Future<void> sample() async {
+    final values = await poll();
+    if (values.isEmpty) {
+      return;
+    }
+    log.write(
+      'state vo=${values['vo']} hwdec=${values['hwdec-current']} '
+      'dv=${values['current-tracks/video/dolby-vision-profile']} '
+      'fmt=${values['video-params/pixelformat']} '
+      'size=${values['width']}x${values['height']} '
+      'cfps=${values['container-fps']} vfps=${values['estimated-vf-fps']} '
+      'vdrops=${values['decoder-frame-drop-count']} '
+      'fdrops=${values['frame-drop-count']} '
+      'mistimed=${values['mistimed-frame-count']}',
+    );
+    if (!mounted) {
+      return;
+    }
     setState(() {
       stats
         ..clear()
-        ..addAll(next);
+        ..addAll(values);
     });
+  }
+
+  Future<void> export() async {
+    await log.flush();
+    final file = File(log.path);
+    if (!await file.exists()) {
+      return;
+    }
+    await SharePlus.instance.share(
+      ShareParams(
+        files: [XFile(log.path, mimeType: 'text/plain')],
+        subject: 'media_kit_simple log',
+        text: 'media_kit_simple playback log',
+      ),
+    );
   }
 
   @override
   void initState() {
     super.initState();
+    log.write('player open path=${widget.path}');
+    subscriptions.add(
+      player.stream.log.listen((event) {
+        log.write('mpv/${event.level} ${event.prefix}: ${event.text}');
+      }),
+    );
+    subscriptions.add(
+      player.stream.error.listen((event) => log.write('player/error: $event')),
+    );
+    subscriptions.add(
+      player.stream.buffering.listen(
+        (event) => log.write('player/buffering: $event'),
+      ),
+    );
     player.open(Media(widget.path));
-    timer = Timer.periodic(const Duration(milliseconds: 500), (_) => poll());
+    timer = Timer.periodic(const Duration(seconds: 1), (_) => sample());
   }
 
   @override
   void dispose() {
     timer?.cancel();
+    for (final subscription in subscriptions) {
+      subscription.cancel();
+    }
+    log.write('player close');
     player.dispose();
     super.dispose();
   }
@@ -192,6 +420,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ],
                       ),
                     ),
+                  ),
+                  IconButton(
+                    onPressed: export,
+                    tooltip: '导出日志',
+                    icon: const Icon(Icons.ios_share, color: Colors.white),
                   ),
                 ],
               ),
