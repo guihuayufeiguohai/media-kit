@@ -297,11 +297,12 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
       } else {
         if (state == AppLifecycleState.resumed &&
             _pauseDueToPauseUponEnteringBackgroundMode) {
-          // iOS may have torn the VideoToolbox session down while backgrounded,
-          // but that only becomes visible on the first decoded frame after
-          // coming back -- so start playing and watch, rather than rebuilding
-          // unconditionally (see `_watchHardwareDecoderAfterResume`).
-          _watchHardwareDecoderAfterResume();
+          // iOS tears the VideoToolbox session down while backgrounded, and
+          // 0013 means mpv no longer falls back to software when that happens
+          // (so `hwdec-current` never reports "no" and there is nothing to
+          // watch). Rebuild directly on resume instead: the hwdec toggle also
+          // queues mpv's exact seek, which restarts decoding at a keyframe.
+          _recoverHardwareDecoder();
         }
         if (widget.resumeUponEnteringForegroundMode &&
             _pauseDueToPauseUponEnteringBackgroundMode) {
@@ -403,6 +404,7 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
     if (platform is! NativePlayer) return;
     final hwdec = widget.controller.notifier.value?.configuration.hwdec;
     if (hwdec == null || hwdec == 'no') return;
+    if (!_hwdecWasActive) return;
     _recoveringHardwareDecoder = true;
     try {
       await platform.setProperty(
