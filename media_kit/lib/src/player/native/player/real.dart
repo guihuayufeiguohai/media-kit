@@ -2615,7 +2615,9 @@ class NativePlayer extends PlatformPlayer {
           // hdr-compute-peak gives libplacebo the real per-frame peak instead
           // of the container maxCLL, bt.2390 compresses only highlights, and
           // target-peak=135 keeps ordinary DV grades at the expected brightness.
-          'hdr-compute-peak': 'yes',
+          // Measuring the peak per frame costs GPU time on mobile; static
+          // metadata (or the Dolby Vision RPU) is accurate enough here.
+          'hdr-compute-peak': 'no',
           'target-peak': '135',
           'target-contrast': '1000',
           'tone-mapping': 'bt.2390',

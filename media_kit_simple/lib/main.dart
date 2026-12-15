@@ -285,6 +285,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     'width',
     'height',
     'container-fps',
+    'osd-dimensions',
+    'display-fps',
     'estimated-vf-fps',
     'decoder-frame-drop-count',
     'frame-drop-count',
@@ -322,6 +324,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       'fmt=${values['video-params/pixelformat']} '
       'size=${values['width']}x${values['height']} '
       'cfps=${values['container-fps']} vfps=${values['estimated-vf-fps']} '
+      'out=${values['osd-dimensions']} dfps=${values['display-fps']} '
       'vdrops=${values['decoder-frame-drop-count']} '
       'fdrops=${values['frame-drop-count']} '
       'mistimed=${values['mistimed-frame-count']}',

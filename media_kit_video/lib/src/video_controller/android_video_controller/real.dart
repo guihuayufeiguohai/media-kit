@@ -6,8 +6,9 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math' as math;
 import 'package:flutter/services.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:media_kit/media_kit.dart';
@@ -45,12 +46,54 @@ class AndroidVideoController extends PlatformVideoController {
     }
   }
 
+  /// Caps the mpv output surface to the physical display size.
+  ///
+  /// media_kit used to render at the *video* size (e.g. 3840x2160 for 4K),
+  /// which makes libplacebo tone map/dither four times more pixels than the
+  /// screen can show and makes Flutter's raster thread composite a 4K external
+  /// texture. Rendering at the display size keeps the same visual result while
+  /// cutting GPU cost dramatically on mobile.
+  (int, int) _capToDisplay(int width, int height) {
+    if (width <= 1 || height <= 1) {
+      return (width, height);
+    }
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) {
+      return (width, height);
+    }
+    final size = views.first.physicalSize;
+    if (size.isEmpty) {
+      return (width, height);
+    }
+    final scale = math.min(
+      1.0,
+      math.min(size.width / width, size.height / height),
+    );
+    if (scale >= 0.999) {
+      return (width, height);
+    }
+    return ((width * scale).round(), (height * scale).round());
+  }
+
+  /// Last `android-surface-size` pushed to mpv.
+  String? _surfaceSize;
+
+  /// `hwdec` currently in effect: Profile 5 forces software decoding.
+  String get _effectiveHwdec =>
+      _dolbyVisionSoftware ? 'no' : configuration.hwdec!;
+
   /// Listener for updating the --wid property.
   Future<void> widListener() {
     return lock.synchronized(() async {
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
-      final androidSurfaceSizeValue = [width, height].join('x');
+      // `0x0` means "use the ANativeWindow size"; it avoids pinning a 1x1
+      // surface when the size is not known yet.
+      final (surfaceWidth, surfaceHeight) =
+          width <= 1 || height <= 1 ? (0, 0) : _capToDisplay(width, height);
+      final surfaceSize = [surfaceWidth, surfaceHeight].join('x');
+      _surfaceSize = surfaceSize;
+      final androidSurfaceSizeValue = surfaceSize;
       final widValue = wid.value?.toString() ?? '0';
       // When --wid is 0, vo=null is required to avoid SIGSEGV.
       final voValue = widValue == '0' ? 'null' : effectiveVo;
@@ -68,6 +111,12 @@ class AndroidVideoController extends PlatformVideoController {
           'gpu-api': 'opengl',
           'gpu-context': 'android',
           'vo': voValue,
+          // `hwdec` must be applied *after* the VO exists: the MediaCodec
+          // zero-copy interop (`aimagereader`) is registered by the VO, and
+          // setting hwdec before that makes FFmpeg fail with
+          // "Both surface and native_window are NULL" and stick to software
+          // decoding for the whole file.
+          'hwdec': _effectiveHwdec,
           // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
           // Not doing so causes error "Could not open codec." & video never gets rendered.
           if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
@@ -200,13 +249,21 @@ class AndroidVideoController extends PlatformVideoController {
           }
 
           final handle = await player.handle;
+          final (surfaceWidth, surfaceHeight) = _capToDisplay(width, height);
+          final surfaceSize = '${surfaceWidth}x$surfaceHeight';
+          if (_surfaceSize != surfaceSize) {
+            _surfaceSize = surfaceSize;
+            // The VO reads this option when it reconfigures, which happens on
+            // the window resize below.
+            await setProperty('android-surface-size', surfaceSize);
+          }
 
           await _channel.invokeMethod(
             'VideoOutputManager.SetSurfaceSize',
             {
               'handle': handle.toString(),
-              'width': width.toString(),
-              'height': height.toString(),
+              'width': surfaceWidth.toString(),
+              'height': surfaceHeight.toString(),
             },
           );
 
@@ -301,8 +358,8 @@ class AndroidVideoController extends PlatformVideoController {
     await controller.setProperties(
       {
         // It is necessary to set vo=null here to avoid SIGSEGV, --wid must be assigned before vo=gpu-next is set.
+        // `hwdec` is intentionally NOT set here; see `widListener()`.
         'vo': 'null',
-        'hwdec': configuration.hwdec!,
         'vid': 'auto',
         'opengl-es': 'yes',
         'gpu-api': 'opengl',
