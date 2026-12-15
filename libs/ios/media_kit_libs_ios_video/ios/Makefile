@@ -7,8 +7,8 @@ all: Frameworks/*.xcframework Frameworks/.symlinks
 # Fribidi, Freetype, Png16, Mbedtls*, Dav1d, Xml2). Every dependency was
 # rewritten to @rpath/<Name>.framework/<Name>, so vendoring all of them is
 # what makes the app launch without dyld errors.
-MPV_BUNDLE_VERSION=v0.1.0-vulkan.19
-MPV_BUNDLE_SHA256SUM=fb6c5321ab08128cdbc2d81010c68d45380a79d23d427c1e73a97966cb6ee867
+MPV_BUNDLE_VERSION=v0.1.0-vulkan.20
+MPV_BUNDLE_SHA256SUM=442efef1107d36166c758efbd76e28539b28bbb88d8aedd1eadd245de9d5d3c4
 MPV_BUNDLE_PATH=guihuayufeiguohai/libmpv-darwin-build-upgrade/releases/download/${MPV_BUNDLE_VERSION}/vulkan-bundle-ios-arm64.tar.gz
 
 # Direct github.com comes FIRST on purpose. Release assets are served by
