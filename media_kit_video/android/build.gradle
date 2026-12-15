@@ -32,7 +32,9 @@ android {
     }
 
     defaultConfig {
-        minSdkVersion 16
+        // libmpv links libvulkan.so (libplacebo Vulkan backend + gpu-context=androidvk),
+        // which is only available from Android 7.0 (API 24).
+        minSdkVersion 24
         consumerProguardFiles 'proguard-rules.pro'
     }
 }

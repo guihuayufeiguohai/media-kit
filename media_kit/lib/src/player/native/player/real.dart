@@ -2606,6 +2606,22 @@ class NativePlayer extends PlatformPlayer {
           // memcpy is cheaper than a deadlock.
           'vd-lavc-dr': 'no',
           'dither': 'fruit',
+        } else if (Platform.isAndroid) ...{
+          // Android now uses vo=gpu-next + libplacebo (see AndroidVideoController),
+          // so HDR10 / HLG / Dolby Vision P5/P8 go through libplacebo's tone
+          // mapper instead of the old vo=gpu shader path. The Flutter
+          // SurfaceProducer is an 8-bit sRGB surface, so target it explicitly
+          // and use the same tuned mapping values as the Apple SDR container:
+          // hdr-compute-peak gives libplacebo the real per-frame peak instead
+          // of the container maxCLL, bt.2390 compresses only highlights, and
+          // target-peak=135 keeps ordinary DV grades at the expected brightness.
+          'hdr-compute-peak': 'yes',
+          'target-peak': '135',
+          'target-contrast': '1000',
+          'tone-mapping': 'bt.2390',
+          'target-prim': 'bt.709',
+          'target-trc': 'srgb',
+          'dither': 'fruit',
         } else ...{
           'dither': 'no',
           'hdr-compute-peak': 'no',

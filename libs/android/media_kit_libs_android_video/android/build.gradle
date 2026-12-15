@@ -39,7 +39,9 @@ android {
     }
 
     defaultConfig {
-        minSdkVersion 16
+        // Upgraded libmpv (mpv 0.42 + libplacebo + Vulkan) links libvulkan.so,
+        // which requires Android 7.0 (API 24) or newer.
+        minSdkVersion 24
     }
 
     dependencies {
@@ -56,12 +58,15 @@ task downloadDependencies(type: Exec) {
         }
         outputDir.mkdirs()
 
+        def releaseTag = "v0.2.0-android.1"
+        def releaseBase = "https://github.com/guihuayufeiguohai/libmpv-android-video-build-upgrade/releases/download/${releaseTag}"
+
         // Download all *.jar dependencies & verify their MD5 checksums.
         def filesToDownload = [
-            ["url": "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/default-arm64-v8a.jar", "md5": "83df25b61193af8fa815e373143ac9af", "destination": file("$buildDir/v1.1.7/default-arm64-v8a.jar")],
-            ["url": "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/default-armeabi-v7a.jar", "md5": "22e21526fefc0a2b8f17adbec9f57590", "destination": file("$buildDir/v1.1.7/default-armeabi-v7a.jar")],
-            ["url": "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/default-x86_64.jar", "md5": "6fa26bf0459b11f1c0b0dbc29e5b940d", "destination": file("$buildDir/v1.1.7/default-x86_64.jar")],
-            ["url": "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/default-x86.jar", "md5": "0d742b756dc9d1fcd84ea271d8b68f32", "destination": file("$buildDir/v1.1.7/default-x86.jar")]
+            ["url": "${releaseBase}/default-arm64-v8a.jar", "md5": "b573829ed1ee4e780826ade7dcd7e55e", "destination": file("$buildDir/${releaseTag}/default-arm64-v8a.jar")],
+            ["url": "${releaseBase}/default-armeabi-v7a.jar", "md5": "293e20e7f35fcbe5c7e32e4801306a20", "destination": file("$buildDir/${releaseTag}/default-armeabi-v7a.jar")],
+            ["url": "${releaseBase}/default-x86_64.jar", "md5": "220ccf4fa5a549cb270133e071b78819", "destination": file("$buildDir/${releaseTag}/default-x86_64.jar")],
+            ["url": "${releaseBase}/default-x86.jar", "md5": "717c47c6d517543963b5d0374d2a43ff", "destination": file("$buildDir/${releaseTag}/default-x86.jar")]
         ]
 
         filesToDownload.each { fileInfo ->

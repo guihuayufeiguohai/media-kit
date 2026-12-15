@@ -57,11 +57,16 @@ class AndroidVideoController extends PlatformVideoController {
       final vidValue = widValue == '0' ? 'no' : 'auto';
       // It is important to re-initialize --vo after --android-surface-size.
       await setProperty('vo', 'null');
+      // `gpu-api=opengl` + `gpu-context=android` are re-applied together with
+      // `vo` so a surface change (rotation / resize) cannot leave gpu-next
+      // probing the Vulkan Android context, which has no MediaCodec interop.
       await setProperties(
         {
           // ORDER IS IMPORTANT.
           'android-surface-size': androidSurfaceSizeValue,
           'wid': widValue,
+          'gpu-api': 'opengl',
+          'gpu-context': 'android',
           'vo': voValue,
           // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
           // Not doing so causes error "Could not open codec." & video never gets rendered.
@@ -143,10 +148,21 @@ class AndroidVideoController extends PlatformVideoController {
         debugPrint('media_kit: Emulator detected.');
         debugPrint('media_kit: Enforcing S/W rendering.');
       }
-      return hw ? 'auto-safe' : 'no';
+      // Zero-copy MediaCodec (`mediacodec`) keeps 10-bit HDR frames on the
+      // GPU through AImageReader -> GLES external texture, so HDR10/HLG tone
+      // mapping stays fully on the GPU. `mediacodec-copy` is the fallback for
+      // devices whose EGL cannot import the hardware buffers.
+      return hw ? 'mediacodec,mediacodec-copy' : 'no';
     }
 
     // Update [configuration] to have default values.
+    // `gpu` is the only VO that can consume `hwdec=mediacodec`: the zero-copy
+    // path (AImageReader -> GL_TEXTURE_EXTERNAL_OES) requires the OpenGL RA.
+    // The upgraded libmpv in media_kit_libs_android_video ships libplacebo +
+    // glslang, so `vo=gpu-next` now works on Android as well and gives proper
+    // libplacebo HDR10/HLG/Dolby Vision rendering -- but since gpu-next's RA is
+    // not a GL RA, MediaCodec interop cannot attach and mpv falls back to
+    // software decoding. Pass `vo: 'gpu-next'` per player for DV titles.
     configuration = configuration.copyWith(
       vo: configuration.vo ?? 'gpu',
       hwdec: configuration.hwdec ?? await getDefaultHwdec(),
@@ -193,17 +209,18 @@ class AndroidVideoController extends PlatformVideoController {
 
     await controller.setProperties(
       {
-        // It is necessary to set vo=null here to avoid SIGSEGV, --wid must be assigned before vo=gpu is set.
+        // It is necessary to set vo=null here to avoid SIGSEGV, --wid must be assigned before vo=gpu-next is set.
         'vo': 'null',
         'hwdec': configuration.hwdec!,
         'vid': 'auto',
         'opengl-es': 'yes',
+        'gpu-api': 'opengl',
         'force-window': 'yes',
         'gpu-context': 'android',
         'sub-use-margins': 'no',
         'sub-font-provider': 'none',
         'sub-scale-with-window': 'yes',
-        'hwdec-codecs': 'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1',
+        'hwdec-codecs': 'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1,vc1',
       },
     );
 

@@ -120,14 +120,16 @@ class VideoControllerConfiguration {
   ///
   /// Default: Platform specific.
   /// * Windows, GNU/Linux, macOS & iOS: `libmpv`
-  /// * Android: `gpu`
+  /// * Android: `gpu` (keeps `hwdec=mediacodec` zero-copy). Use `gpu-next`
+  ///   for libplacebo / Dolby Vision; it drops to software decoding because
+  ///   MediaCodec interop is GL-only.
   final String? vo;
 
   /// Sets the [`--hwdec`](https://mpv.io/manual/stable/#options-hwdec) property on native backend.
   ///
   /// Default: Platform specific.
   /// * Windows, GNU/Linux, macOS & iOS : `auto`
-  /// * Android: `auto-safe`
+  /// * Android: `mediacodec,mediacodec-copy`
   final String? hwdec;
 
   /// The scale for the video output.
