@@ -19,11 +19,19 @@ which mirrors the iOS `libmpv-darwin-build-upgrade` stack:
 | libass / harfbuzz / fribidi / freetype | 0.17.5 / 14.6.0 / 1.0.17 / 2.14.3 |
 
 * `minSdkVersion` is now **24** (libmpv links `libvulkan.so`).
-* `hwdec=mediacodec,mediacodec-copy` is the default: 10-bit HDR10/HLG frames stay
-  on the GPU as a `GL_TEXTURE_EXTERNAL_OES` texture (`aimagereader` interop).
-* `vo=gpu-next` is available for libplacebo's Dolby Vision (P5/P8) and HDR tone
-  mapping. mpv's MediaCodec interop is GL-only, so gpu-next falls back to
-  software decoding — use it only when colour accuracy matters more than power.
+* Defaults on Android: `vo=gpu-next` (libplacebo) + `hwdec=mediacodec,mediacodec-copy`.
+  Zero-copy hardware decoding is preserved: mpv wraps the
+  `GL_TEXTURE_EXTERNAL_OES` texture created by the AImageReader interop into a
+  libplacebo texture (`hwdec_get_tex` + `pl_opengl_wrap`), so HDR10 / HLG frames
+  are tone mapped by libplacebo without leaving the GPU.
+* Dolby Vision Profile 8 (HDR10-compatible base layer) is hardware decoded and
+  tone mapped as HDR10.
+* Dolby Vision Profile 5 (IPT-PQ-C2, no HDR10 fallback) cannot carry its DOVI
+  metadata through MediaCodec, so `media_kit_video` detects it from
+  `current-tracks/video/dolby-vision-profile` and switches **that title** to
+  software decoding (`hwdec=no`) so libplacebo can apply the Dolby Vision
+  reshaping and RPU tone mapping. No app-side configuration is required; 1080p
+  P5 is comfortable, 4K P5 is CPU-bound on mid-range devices.
 * HDR defaults (`hdr-compute-peak=yes`, `target-peak=135`, `tone-mapping=bt.2390`,
   `target-prim=bt.709`, `target-trc=srgb`) are applied in `media_kit`.
 

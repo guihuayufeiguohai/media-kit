@@ -31,8 +31,9 @@ extension VideoOutputModeWire on VideoOutputMode {
   String get wire =>
       this == VideoOutputMode.metalLayer ? 'metalLayer' : 'texture';
 
-  static VideoOutputMode parse(String? value) =>
-      value == 'metalLayer' ? VideoOutputMode.metalLayer : VideoOutputMode.texture;
+  static VideoOutputMode parse(String? value) => value == 'metalLayer'
+      ? VideoOutputMode.metalLayer
+      : VideoOutputMode.texture;
 }
 
 /// {@template platform_video_controller}
@@ -120,9 +121,9 @@ class VideoControllerConfiguration {
   ///
   /// Default: Platform specific.
   /// * Windows, GNU/Linux, macOS & iOS: `libmpv`
-  /// * Android: `gpu` (keeps `hwdec=mediacodec` zero-copy). Use `gpu-next`
-  ///   for libplacebo / Dolby Vision; it drops to software decoding because
-  ///   MediaCodec interop is GL-only.
+  /// * Android: `gpu-next` (libplacebo, still zero-copy with
+  ///   `hwdec=mediacodec`). Dolby Vision Profile 5 falls back to software
+  ///   decoding automatically so libplacebo can apply the DV reshaping.
   final String? vo;
 
   /// Sets the [`--hwdec`](https://mpv.io/manual/stable/#options-hwdec) property on native backend.

@@ -53,7 +53,7 @@ class AndroidVideoController extends PlatformVideoController {
       final androidSurfaceSizeValue = [width, height].join('x');
       final widValue = wid.value?.toString() ?? '0';
       // When --wid is 0, vo=null is required to avoid SIGSEGV.
-      final voValue = widValue == '0' ? 'null' : configuration.vo!;
+      final voValue = widValue == '0' ? 'null' : effectiveVo;
       final vidValue = widValue == '0' ? 'no' : 'auto';
       // It is important to re-initialize --vo after --android-surface-size.
       await setProperty('vo', 'null');
@@ -80,6 +80,88 @@ class AndroidVideoController extends PlatformVideoController {
     });
   }
 
+  /// Dolby Vision profile of the currently playing video track (`0` = not
+  /// Dolby Vision, `5` = IPT-PQ-C2, `8` = HDR10-compatible base layer, ...).
+  int? _dolbyVisionProfile;
+
+  /// Whether Dolby Vision Profile 5 forced software decoding for this title.
+  bool _dolbyVisionSoftware = false;
+
+  /// `hwdec` / `vo` values to restore once the Profile 5 stream is replaced.
+  String? _savedHwdec;
+  String? _savedVo;
+
+  /// The `--vo` currently in effect (accounts for the Dolby Vision switch).
+  String get effectiveVo =>
+      _dolbyVisionSoftware ? 'gpu-next' : configuration.vo!;
+
+  /// [StreamSubscription] for listening to track changes.
+  StreamSubscription<Tracks>? tracksSubscription;
+
+  /// Queries mpv for the Dolby Vision profile of the selected video track and
+  /// reconfigures decoding if needed.
+  ///
+  /// Android's MediaCodec HEVC decoder does not process the Dolby Vision RPU
+  /// and FFmpeg's mediacodec wrapper never hands DOVI metadata to mpv, so a
+  /// Profile 5 stream (IPT-PQ-C2, no HDR10-compatible base layer) hardware
+  /// decoded through AImageReader comes out with wrong colors. Profile 8 has an
+  /// HDR10-compatible base layer and stays on the zero-copy hardware path.
+  Future<void> refreshDolbyVision() async {
+    int? profile;
+    try {
+      final value = await platform.getProperty(
+        'current-tracks/video/dolby-vision-profile',
+        waitForInitialization: false,
+      );
+      profile = int.tryParse(value.trim());
+    } catch (_) {
+      profile = null;
+    }
+    if (profile == _dolbyVisionProfile) {
+      return;
+    }
+    _dolbyVisionProfile = profile;
+    await applyDolbyVisionProfile();
+  }
+
+  /// Toggles between the zero-copy MediaCodec hardware path and software
+  /// decoding + libplacebo (which applies the Dolby Vision reshaping itself).
+  ///
+  /// Everything happens automatically: the app never has to inspect the file
+  /// or pick a VO per title.
+  Future<void> applyDolbyVisionProfile() async {
+    // Only manage the platform default VOs; a caller explicitly asking for
+    // e.g. `mediacodec_embed` or a custom VO keeps full control.
+    final vo = configuration.vo ?? 'gpu-next';
+    if (vo != 'gpu' && vo != 'gpu-next') {
+      return;
+    }
+    final wantSoftware = _dolbyVisionProfile == 5;
+    await lock.synchronized(() async {
+      if (wantSoftware == _dolbyVisionSoftware) {
+        return;
+      }
+      if (wantSoftware) {
+        _savedHwdec = configuration.hwdec;
+        _savedVo = effectiveVo;
+        // Profile 5 needs libplacebo + FFmpeg's DOVI metadata.
+        await setProperty('hwdec', 'no');
+        if (effectiveVo != 'gpu-next') {
+          await setProperty('vo', 'gpu-next');
+        }
+        debugPrint(
+          'media_kit: Dolby Vision Profile 5 detected, using software decoding + libplacebo.',
+        );
+      } else {
+        await setProperty('hwdec', _savedHwdec ?? configuration.hwdec!);
+        if (effectiveVo != (_savedVo ?? 'gpu-next')) {
+          await setProperty('vo', _savedVo ?? 'gpu-next');
+        }
+      }
+      _dolbyVisionSoftware = wantSoftware;
+    });
+  }
+
   /// [StreamSubscription] for listening to video [Rect].
   StreamSubscription<VideoParams>? videoParamsSubscription;
 
@@ -89,48 +171,57 @@ class AndroidVideoController extends PlatformVideoController {
     super.configuration,
   ) {
     wid.addListener(widListener);
+    tracksSubscription = player.stream.tracks.listen(
+      (_) => refreshDolbyVision(),
+    );
     videoParamsSubscription = player.stream.videoParams.listen(
-      (event) => lock.synchronized(() async {
-        final int width;
-        final int height;
-        if (event.rotate == 0 || event.rotate == 180) {
-          width = event.dw ?? 0;
-          height = event.dh ?? 0;
-        } else {
-          // width & height are swapped for 90 or 270 degrees rotation.
-          width = event.dh ?? 0;
-          height = event.dw ?? 0;
-        }
+      (event) async {
+        // The track list may arrive before the video track is selected; the
+        // first video-params event always has the final selection.
+        await refreshDolbyVision();
 
-        final isZero = width == 0 || height == 0;
-        final isSame = width == rect.value?.width.toInt() &&
-            height == rect.value?.height.toInt();
-        if (isZero || isSame) {
-          return;
-        }
+        await lock.synchronized(() async {
+          final int width;
+          final int height;
+          if (event.rotate == 0 || event.rotate == 180) {
+            width = event.dw ?? 0;
+            height = event.dh ?? 0;
+          } else {
+            // width & height are swapped for 90 or 270 degrees rotation.
+            width = event.dh ?? 0;
+            height = event.dw ?? 0;
+          }
 
-        final handle = await player.handle;
+          final isZero = width == 0 || height == 0;
+          final isSame = width == rect.value?.width.toInt() &&
+              height == rect.value?.height.toInt();
+          if (isZero || isSame) {
+            return;
+          }
 
-        await _channel.invokeMethod(
-          'VideoOutputManager.SetSurfaceSize',
-          {
-            'handle': handle.toString(),
-            'width': width.toString(),
-            'height': height.toString(),
-          },
-        );
+          final handle = await player.handle;
 
-        rect.value = Rect.fromLTWH(
-          0.0,
-          0.0,
-          width.toDouble(),
-          height.toDouble(),
-        );
+          await _channel.invokeMethod(
+            'VideoOutputManager.SetSurfaceSize',
+            {
+              'handle': handle.toString(),
+              'width': width.toString(),
+              'height': height.toString(),
+            },
+          );
 
-        if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
-          waitUntilFirstFrameRenderedCompleter.complete();
-        }
-      }),
+          rect.value = Rect.fromLTWH(
+            0.0,
+            0.0,
+            width.toDouble(),
+            height.toDouble(),
+          );
+
+          if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
+            waitUntilFirstFrameRenderedCompleter.complete();
+          }
+        });
+      },
     );
   }
 
@@ -156,15 +247,15 @@ class AndroidVideoController extends PlatformVideoController {
     }
 
     // Update [configuration] to have default values.
-    // `gpu` is the only VO that can consume `hwdec=mediacodec`: the zero-copy
-    // path (AImageReader -> GL_TEXTURE_EXTERNAL_OES) requires the OpenGL RA.
-    // The upgraded libmpv in media_kit_libs_android_video ships libplacebo +
-    // glslang, so `vo=gpu-next` now works on Android as well and gives proper
-    // libplacebo HDR10/HLG/Dolby Vision rendering -- but since gpu-next's RA is
-    // not a GL RA, MediaCodec interop cannot attach and mpv falls back to
-    // software decoding. Pass `vo: 'gpu-next'` per player for DV titles.
+    // `gpu-next` runs on libplacebo and still consumes zero-copy MediaCodec
+    // frames: mpv wraps the `GL_TEXTURE_EXTERNAL_OES` texture created by the
+    // AImageReader interop into a `pl_tex` (`hwdec_get_tex`), so hardware
+    // decoding is preserved while HDR10/HLG get libplacebo's tone mapping.
+    // Dolby Vision Profile 5 cannot carry its DOVI metadata through
+    // MediaCodec; `applyDolbyVisionProfile()` switches that case to software
+    // decoding automatically.
     configuration = configuration.copyWith(
-      vo: configuration.vo ?? 'gpu',
+      vo: configuration.vo ?? 'gpu-next',
       hwdec: configuration.hwdec ?? await getDefaultHwdec(),
     );
 
@@ -249,6 +340,7 @@ class AndroidVideoController extends PlatformVideoController {
     super.dispose();
     wid.dispose();
     wid.removeListener(widListener);
+    await tracksSubscription?.cancel();
     await videoParamsSubscription?.cancel();
     final handle = await player.handle;
     _controllers.remove(handle);
