@@ -19,7 +19,9 @@ dependencies:
   media_kit_video:
     path: ../media_kit_video
 
-  file_picker: ^12.0.0-beta.3
+  # Pinned: 12.3.0+ changed pickFiles() to return List<PlatformFile>, while
+  # this test app still uses FilePickerResult.files.
+  file_picker: 12.0.0-beta.3
   http: ^1.2.2
   path: ^1.9.1
   path_provider: ^2.1.5
