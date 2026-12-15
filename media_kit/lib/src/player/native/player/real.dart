@@ -2624,6 +2624,12 @@ class NativePlayer extends PlatformPlayer {
           'target-prim': 'bt.709',
           'target-trc': 'srgb',
           'dither': 'fruit',
+          // Direct rendering tries to allocate a "host-cached" image the GPU
+          // can map straight from the decoder; for 4K 10-bit that allocation
+          // fails on Android ("DR failed - disabling") and mpv falls back to a
+          // copy anyway. Skip the failed attempt + reconfig churn and copy from
+          // the start, exactly like the Apple branch.
+          'vd-lavc-dr': 'no',
         } else ...{
           'dither': 'no',
           'hdr-compute-peak': 'no',

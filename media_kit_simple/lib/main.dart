@@ -173,10 +173,6 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final List<String> files = [];
 
-  /// Align playback to the display refresh and mix frames so 23.976 fps
-  /// content does not judder on a 60/120 Hz panel.
-  bool smooth = true;
-
   Future<void> import() async {
     final result = await FilePicker.pickFiles(type: FileType.any);
     if (result == null || result.files.isEmpty) {
@@ -194,7 +190,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void open(String path) {
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => PlayerScreen(path: path, smooth: smooth),
+        builder: (_) => PlayerScreen(path: path),
       ),
     );
   }
@@ -232,51 +228,37 @@ class _HomeScreenState extends State<HomeScreen> {
         icon: const Icon(Icons.video_file),
         label: const Text('导入视频'),
       ),
-      body: Column(
-        children: [
-          SwitchListTile(
-            value: smooth,
-            onChanged: (value) => setState(() => smooth = value),
-            title: const Text('平滑 24p（对齐刷新 + 插帧）'),
-            subtitle: const Text('关闭后恢复 mpv 默认的 audio 同步'),
-          ),
-          const Divider(height: 1.0),
-          Expanded(
-            child: files.isEmpty
-                ? const Center(child: Text('点右下角导入一个本地视频'))
-                : ListView.builder(
-                    itemCount: files.length,
-                    itemBuilder: (context, index) {
-                      final path = files[index];
-                      final name = path.split('/').last;
-                      return ListTile(
-                        leading: const Icon(Icons.movie),
-                        title: Text(
-                          name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          path,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        onTap: () => open(path),
-                      );
-                    },
+      body: files.isEmpty
+          ? const Center(child: Text('点右下角导入一个本地视频'))
+          : ListView.builder(
+              itemCount: files.length,
+              itemBuilder: (context, index) {
+                final path = files[index];
+                final name = path.split('/').last;
+                return ListTile(
+                  leading: const Icon(Icons.movie),
+                  title: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-          ),
-        ],
-      ),
+                  subtitle: Text(
+                    path,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: () => open(path),
+                );
+              },
+            ),
     );
   }
 }
 
 class PlayerScreen extends StatefulWidget {
-  const PlayerScreen({super.key, required this.path, this.smooth = true});
+  const PlayerScreen({super.key, required this.path});
 
   final String path;
-  final bool smooth;
 
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
@@ -394,43 +376,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _start() async {
-    // Wait for the Android video output to exist before loading the file:
-    // hwdec and vo must already be initialized, otherwise FFmpeg logs
-    // "Both surface and native_window are NULL" and software-decodes the
-    // whole file.
-    if (controller.id.value == null) {
-      final ready = Completer<void>();
-      void listener() {
-        if (controller.id.value != null && !ready.isCompleted) {
-          ready.complete();
-        }
-      }
-
-      controller.id.addListener(listener);
-      await ready.future.timeout(
-        const Duration(seconds: 5),
-        onTimeout: () {},
-      );
-      controller.id.removeListener(listener);
-    }
-    if (widget.smooth) {
-      await _set('video-sync', 'display-resample');
-      await _set('display-fps-override', '60');
-      await _set('interpolation', 'yes');
-    }
-    log.write(
-      'player open path=${widget.path} smooth=${widget.smooth} '
-      'surface=${controller.id.value}',
-    );
+    // No surface-wait, no video-sync/interpolation presets: the library now
+    // gates video decoding on `--wid` (AndroidVideoController sets `vid=no`
+    // until the surface + final VO are ready), so opening immediately is both
+    // correct and free of the mid-stream VO rebuild that used to flood HEVC
+    // reference-frame errors.
+    log.write('player open path=${widget.path}');
     await player.open(Media(widget.path));
     timer = Timer.periodic(const Duration(seconds: 1), (_) => sample());
-  }
-
-  Future<void> _set(String key, String value) async {
-    final platform = player.platform;
-    if (platform is NativePlayer) {
-      await platform.setProperty(key, value, waitForInitialization: false);
-    }
   }
 
   @override
