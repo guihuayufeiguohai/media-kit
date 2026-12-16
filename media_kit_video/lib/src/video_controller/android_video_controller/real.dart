@@ -117,12 +117,9 @@ class AndroidVideoController extends PlatformVideoController {
           // "Both surface and native_window are NULL" and stick to software
           // decoding for the whole file.
           'hwdec': _effectiveHwdec,
-          // `vid` is set *last*, after `vo` and `hwdec`, so the decoder starts
-          // only once the surface + final VO are in place. `vid=no` was set in
-          // `create()`; this is the single point where it flips to `auto` and
-          // decoding begins from the current (keyframe) position without a
-          // mid-stream VO rebuild.
-          'vid': vidValue,
+          // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
+          // Not doing so causes error "Could not open codec." & video never gets rendered.
+          if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
         },
       );
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
@@ -363,13 +360,7 @@ class AndroidVideoController extends PlatformVideoController {
         // It is necessary to set vo=null here to avoid SIGSEGV, --wid must be assigned before vo=gpu-next is set.
         // `hwdec` is intentionally NOT set here; see `widListener()`.
         'vo': 'null',
-        // `vid=no` defers video decoding until the Android surface (`--wid`)
-        // is allocated and `widListener()` has switched `vo` to its final
-        // value. Starting the decoder before that makes mpv tear it down and
-        // rebuild it mid-GOP when `--wid` arrives, which on HEVC floods
-        // "Could not find ref with POC"/"First slice in a frame missing" and
-        // skips Dolby Vision RPUs.
-        'vid': 'no',
+        'vid': 'auto',
         'opengl-es': 'yes',
         'gpu-api': 'opengl',
         'force-window': 'yes',
