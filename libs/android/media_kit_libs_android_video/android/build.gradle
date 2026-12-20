@@ -63,8 +63,8 @@ task downloadDependencies(type: Exec) {
 
         // Download all *.jar dependencies & verify their MD5 checksums.
         def filesToDownload = [
-            ["url": "${releaseBase}/default-arm64-v8a.jar", "md5": "8298e70cc165ff2bc9dfb4f80479c9d8", "destination": file("$buildDir/${releaseTag}/default-arm64-v8a.jar")],
-            ["url": "${releaseBase}/default-armeabi-v7a.jar", "md5": "5c39b9c8077c6b9d0734f5b992f4d997", "destination": file("$buildDir/${releaseTag}/default-armeabi-v7a.jar")],
+            ["url": "${releaseBase}/default-arm64-v8a.jar", "md5": "b7698e87c88e0b6756c0ba31ac8697cc", "destination": file("$buildDir/${releaseTag}/default-arm64-v8a.jar")],
+            ["url": "${releaseBase}/default-armeabi-v7a.jar", "md5": "fddb8b511aae77688b25bfdcb6933492", "destination": file("$buildDir/${releaseTag}/default-armeabi-v7a.jar")],
             ["url": "${releaseBase}/default-x86_64.jar", "md5": "216dc211fe4f12cd75aebf4eb4ff38ae", "destination": file("$buildDir/${releaseTag}/default-x86_64.jar")],
             ["url": "${releaseBase}/default-x86.jar", "md5": "33aef759cb0eb0da0efa36bd261c5522", "destination": file("$buildDir/${releaseTag}/default-x86.jar")]
         ]

@@ -1144,6 +1144,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // reference-frame errors.
     log.write('player open path=${widget.path}');
     await _applyPerfTweaks();
+    // Wait for the Android SurfaceView (wid) to exist before opening the
+    // media: otherwise mpv starts with vo=null and software-decodes 4K DV at
+    // 100% CPU, which starves the UI/SurfaceView creation on slow TVs and
+    // delays hwdec by 10+ seconds.
+    try {
+      final plat = await controller.platform.future
+          .timeout(const Duration(seconds: 2));
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      bool ready() {
+        final r = plat.rect.value;
+        return r != null && r.width > 1 && r.height > 1;
+      }
+      while (!ready() && DateTime.now().isBefore(deadline)) {
+        await Future.delayed(const Duration(milliseconds: 30));
+      }
+      log.write('surface wait done rect=${plat.rect.value}');
+    } catch (_) {}
     await player.open(Media(widget.path));
     // 测试用标记（仅调试）：dvfast/dvfast_off 控制 DV 快速路径，
     // outmode_<mode> 控制输出规格，hide_debug 隐藏调试框，

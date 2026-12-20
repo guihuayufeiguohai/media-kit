@@ -552,8 +552,35 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                         // 再次触发 widListener 重建 VO，形成起播死循环
                                         // （表现为反复 seek/解码器重启的极度卡顿+条纹）。
                                         // 让 PlatformView 常驻，只由 rect 决定布局。
+                                        // PlatformView mode must mount even
+                                        // before the first video-params/rect
+                                        // event: while video decoding is
+                                        // gated off (vid=no) there is no
+                                        // rect yet, and the SurfaceView is
+                                        // what triggers wid -> vid=auto.
+                                        final dpr = isPlatformView
+                                            ? MediaQuery.devicePixelRatioOf(
+                                                context,
+                                              )
+                                            : 1.0;
+                                        // PlatformView mode must mount even
+                                        // before the first video-params/rect
+                                        // event (the surface is what lets mpv
+                                        // enable hardware decoding). Use the
+                                        // full screen as a provisional rect so
+                                        // the native SurfaceView is created at
+                                        // a sane size instead of 1x1.
+                                        final mqSize =
+                                            MediaQuery.sizeOf(context);
+                                        final layoutRect = rect ??
+                                            Rect.fromLTWH(
+                                              0,
+                                              0,
+                                              mqSize.width * dpr,
+                                              mqSize.height * dpr,
+                                            );
                                         if ((id != null || isPlatformView) &&
-                                            rect != null &&
+                                            (rect != null || isPlatformView) &&
                                             (isPlatformView || _visible)) {
                                           // PlatformView modes lay the child
                                           // out in device pixels so the native
@@ -563,22 +590,17 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                           // only uses the child's aspect ratio,
                                           // so the picture is visually
                                           // identical.
-                                          final dpr = isPlatformView
-                                              ? MediaQuery.devicePixelRatioOf(
-                                                  context,
-                                                )
-                                              : 1.0;
                                           final width =
                                               videoViewParameters.aspectRatio ==
                                                       null
-                                                  ? rect.width
-                                                  : rect.height *
+                                                  ? layoutRect.width
+                                                  : layoutRect.height *
                                                       videoViewParameters
                                                           .aspectRatio!;
                                           return SizedBox(
                                             // Apply aspect ratio if provided.
                                             width: width / dpr,
-                                            height: rect.height / dpr,
+                                            height: layoutRect.height / dpr,
                                             child: Stack(
                                               children: [
                                                 const SizedBox(),
@@ -604,8 +626,8 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                                 // Keep the video hidden before the first frame renders. In native implementation, if no default frame size is passed (through VideoController), a starting 1 pixel sized texture/surface is created to initialize the render context & check for H/W support.
                                                 // This is then resized based on the video dimensions & accordingly texture ID, texture, EGLDisplay, EGLSurface etc. (depending upon platform) are also changed. Just don't show that 1 pixel texture to the UI.
                                                 // NOTE: Unmounting |Texture| causes the |MarkTextureFrameAvailable| to not do anything on GNU/Linux.
-                                                if (rect.width <= 1.0 &&
-                                                    rect.height <= 1.0)
+                                                if (layoutRect.width <= 1.0 &&
+                                                    layoutRect.height <= 1.0)
                                                   Positioned.fill(
                                                     child: Container(
                                                       color:

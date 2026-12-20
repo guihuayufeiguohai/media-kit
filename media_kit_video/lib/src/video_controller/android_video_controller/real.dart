@@ -758,9 +758,9 @@ class AndroidVideoController extends PlatformVideoController {
       try {
         profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
       } catch (_) {}
-      final prof = TierProfile.fromJson(
-        (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
-      );
+      final profMap = (jsonDecode('$profRaw') as Map).cast<String, dynamic>();
+      profMap['lowEndGpu'] = _lowEndGpu;
+      final prof = TierProfile.fromJson(profMap);
       TierState? cached;
       try {
         final raw = await _channel.invokeMethod('Utils.LoadTierState') ?? '';
@@ -786,9 +786,9 @@ class AndroidVideoController extends PlatformVideoController {
     try {
       profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
     } catch (_) {}
-    final prof = TierProfile.fromJson(
-      (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
-    );
+    final profMap = (jsonDecode('$profRaw') as Map).cast<String, dynamic>();
+    profMap['lowEndGpu'] = _lowEndGpu;
+    final prof = TierProfile.fromJson(profMap);
     String benchRaw = '{}';
     try {
       benchRaw = await _channel.invokeMethod('Utils.BenchmarkDevice') ?? '{}';

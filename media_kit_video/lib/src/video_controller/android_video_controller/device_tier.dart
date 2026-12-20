@@ -41,6 +41,7 @@ class TierProfile {
   final bool p010;
   final bool nv12;
   final bool dvDecoder;
+  final bool lowEndGpu;
 
   const TierProfile({
     this.renderer = '',
@@ -60,6 +61,7 @@ class TierProfile {
     this.p010 = false,
     this.nv12 = false,
     this.dvDecoder = false,
+    this.lowEndGpu = false,
   });
 
   factory TierProfile.fromJson(Map<String, dynamic> j) {
@@ -83,6 +85,7 @@ class TierProfile {
       p010: b('p010'),
       nv12: b('nv12'),
       dvDecoder: b('dvDecoder'),
+      lowEndGpu: b('lowEndGpu'),
     );
   }
 
@@ -104,9 +107,10 @@ class TierProfile {
         'p010': p010,
         'nv12': nv12,
         'dvDecoder': dvDecoder,
+        'lowEndGpu': lowEndGpu,
       };
 
-  String get cacheKey => '$renderer|$sdkInt|$appVersionCode';
+  String get cacheKey => '$renderer|$sdkInt|$appVersionCode|low=${lowEndGpu ? 1 : 0}';
 }
 
 class TierBench {
@@ -449,6 +453,11 @@ TierScores computeTierScores(TierProfile p, TierBench b) {
 
 String chooseSdrTier(TierProfile p, TierBench b) {
   if (!p.hevcMain10) return 'L7';
+  // Low-end TV GPUs (Mali-G31/G51/G52, Adreno 5xx/60x, PowerVR): the
+  // synthetic benchmark overestimates real libplacebo cost badly (e.g. a
+  // Mali-G31 TV scored fast 1440p=68fps but gpu-next P5 at 1080p dropped
+  // ~20 frames/s), so go straight to the legacy vo_gpu 720p single-pass tier.
+  if (p.lowEndGpu) return 'L6a';
   final f1440 = b.fast['1440'] ?? 0;
   final f1080 = b.fast['1080'] ?? 0;
   final f720 = b.fast['720'] ?? 0;
