@@ -434,7 +434,6 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// Auto tier state (profile + benchmark + scores + per-content tiers).
   TierState? _tierState;
-  TierProfile? _profile;
   String _tierOverride = 'auto';
   bool _doviFastUserSet = false;
 
@@ -538,16 +537,13 @@ class AndroidVideoController extends PlatformVideoController {
     if (vo != 'gpu' && vo != 'gpu-next') {
       return;
     }
-    await lock.synchronized(() async {
-      // Before the surface exists the hwdec must not be touched: it is applied
-      // by widListener() (via _effectiveHwdec) once the VO exists. `wid.value`
-      // is 0 (not null) while the SurfaceView is detached, so test both.
-      if (wid.value == null || wid.value == 0) {
-        return;
-      }
-      await setProperty('hwdec', _effectiveHwdec);
-    });
-    _verifyHwdec();
+    // The tier can differ per content type (SDR vs P5/P8): vo, output size,
+    // SDR target and hwdec (Y2Y vs copy / legacy vo_gpu) may all change when
+    // the profile becomes known. Re-run the full VO reconfiguration.
+    if (wid.value == null || wid.value == 0) {
+      return;
+    }
+    await widListener();
   }
 
   /// 测试/诊断：切到软解（hwdec=no）或恢复自动硬解。
@@ -765,7 +761,6 @@ class AndroidVideoController extends PlatformVideoController {
       final prof = TierProfile.fromJson(
         (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
       );
-      _profile = prof;
       TierState? cached;
       try {
         final raw = await _channel.invokeMethod('Utils.LoadTierState') ?? '';
@@ -794,7 +789,6 @@ class AndroidVideoController extends PlatformVideoController {
     final prof = TierProfile.fromJson(
       (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
     );
-    _profile = prof;
     String benchRaw = '{}';
     try {
       benchRaw = await _channel.invokeMethod('Utils.BenchmarkDevice') ?? '{}';
