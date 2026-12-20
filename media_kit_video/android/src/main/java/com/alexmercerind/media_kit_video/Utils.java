@@ -422,7 +422,7 @@ public abstract class Utils {
                     + "  for (int i = 0; i < 6; i++) {\n"
                     + "    vec2 uv = v_uv + vec2(float(i) * 0.011, float(i) * 0.007);\n"
                     + "    vec3 yuv = vec3(texture(u_texY, uv).r, texture(u_texUV, uv).rg);\n"
-                    + "    vec3 uv2 = texture(u_texUV, uv * 0.5 + 0.25).rg;\n"
+                    + "    vec2 uv2 = texture(u_texUV, uv * 0.5 + 0.25).rg;\n"
                     + "    mat3 m = mat3(1.164, 1.164, 1.164, 0.0, -0.213, -0.533, 1.793, 0.0, -2.112);\n"
                     + "    vec3 rgb = m * (yuv - vec3(0.0625, 0.5, 0.5)) + vec3(uv2.x, uv2.y, uv2.x) * 0.01;\n"
                     + "    vec3 lin = pq_eotf(rgb);\n"
