@@ -551,7 +551,7 @@ class SystemStats {
 
 class _PlayerScreenState extends State<PlayerScreen> {
   late final Player player = Player(
-    configuration: const PlayerConfiguration(logLevel: MPVLogLevel.debug),
+    configuration: const PlayerConfiguration(logLevel: MPVLogLevel.warn),
   );
   late final VideoController controller = VideoController(
     player,
@@ -711,6 +711,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           'L5a',
                           'L5b',
                           'L5c',
+                          'L5d',
+                          'L5e',
                           'L6a',
                           'L6b',
                           'L6c',
@@ -991,6 +993,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     'video-params/gamma',
     'user-data/tier',
     'user-data/tier-score',
+    'time-pos',
   ];
 
   Future<Map<String, String>> poll() async {
@@ -1021,7 +1024,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final sys = await _sysStats.sample();
     final values = <String, String>{...sys, ...polled};
     log.write(
-      'state vo=${values['vo']} hwdec=${values['hwdec-current']} '
+      'state pos=${values['time-pos']} vo=${values['vo']} hwdec=${values['hwdec-current']} '
       'dv=${values['current-tracks/video/dolby-vision-profile']} '
       'fmt=${values['video-params/pixelformat']} '
       'size=${values['width']}x${values['height']} '
@@ -1198,7 +1201,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ? 'off'
                         : null;
         String? outmode;
-        for (final m in const ['original', '2160', '1440', '1080', '720']) {
+        for (final m in const ['original', '2160', '1440', '1080', '720', '540', '480']) {
           if (File('${dir.path}/outmode_$m').existsSync()) {
             outmode = m;
             break;
@@ -1254,6 +1257,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
           'L5a',
           'L5b',
           'L5c',
+          'L5d',
+          'L5e',
           'L6a',
           'L6b',
           'L6c',

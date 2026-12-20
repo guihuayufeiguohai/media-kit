@@ -370,47 +370,56 @@ class AndroidVideoController extends PlatformVideoController {
     if (attachedWid == null || attachedWid == 0) {
       return;
     }
-    await Future.delayed(const Duration(seconds: 2));
-    if (_dolbyVisionProfile != 5 || _y2yFailed) {
-      return;
-    }
-    // Surface went away or swapped while waiting: this attempt says nothing
-    // about Y2Y support, and the next widListener() schedules a fresh check.
-    if (wid.value != attachedWid) {
-      return;
-    }
-    try {
-      final vo = (await platform.getProperty(
-        'vo',
-        waitForInitialization: false,
-      ))
-          .trim();
-      if (vo == 'null' || vo.isEmpty) {
+    await Future.delayed(const Duration(seconds: 1));
+    // Poll for a conclusive verdict. On slow devices the decoder can take
+    // several seconds to initialize (and tier switches / VO rebuilds reset it
+    // to empty), so a single sample 2s in used to misread "" as a Y2Y failure
+    // and permanently fall back to mediacodec-copy.
+    for (var attempt = 0; attempt < 12; attempt++) {
+      if (_dolbyVisionProfile != 5 || _y2yFailed) {
         return;
       }
-      final current = (await platform.getProperty(
-        'hwdec-current',
-        waitForInitialization: false,
-      ))
-          .trim();
-      // Re-check after the async property reads: a surface change could have
-      // happened in between.
-      if (wid.value != attachedWid || _dolbyVisionProfile != 5) {
+      // Surface went away or swapped while waiting: this attempt says nothing
+      // about Y2Y support, and the next widListener() schedules a fresh check.
+      if (wid.value != attachedWid) {
         return;
       }
-      if (current == 'no' || current.isEmpty) {
-        debugPrint(
-          'media_kit: Y2Y hwdec did not initialize '
-          '(hwdec-current="$current"), falling back to mediacodec-copy',
-        );
-        _y2yFailed = true;
-        await lock.synchronized(() async {
-          if (wid.value != null && wid.value != 0) {
-            await setProperty('hwdec', _effectiveHwdec);
+      try {
+        final vo = (await platform.getProperty(
+          'vo',
+          waitForInitialization: false,
+        ))
+            .trim();
+        if (vo != 'null' && vo.isNotEmpty) {
+          final current = (await platform.getProperty(
+            'hwdec-current',
+            waitForInitialization: false,
+          ))
+              .trim();
+          if (wid.value != attachedWid || _dolbyVisionProfile != 5) {
+            return;
           }
-        });
-      }
-    } catch (_) {}
+          if (current == 'mediacodec') {
+            return; // Y2Y active
+          }
+          if (current == 'no' || current == 'mediacodec-copy') {
+            debugPrint(
+              'media_kit: Y2Y hwdec did not initialize '
+              '(hwdec-current="$current"), falling back to mediacodec-copy',
+            );
+            _y2yFailed = true;
+            await lock.synchronized(() async {
+              if (wid.value != null && wid.value != 0) {
+                await setProperty('hwdec', _effectiveHwdec);
+              }
+            });
+            return;
+          }
+          // Empty / still switching: keep waiting for the decoder.
+        }
+      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
   }
 
   /// Dolby Vision profile of the currently playing video track (`0` = not

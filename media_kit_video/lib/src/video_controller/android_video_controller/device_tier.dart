@@ -15,6 +15,8 @@ const List<String> kTierLadder = <String>[
   'L5a',
   'L5b',
   'L5c',
+  'L5d',
+  'L5e',
   'L6a',
   'L6b',
   'L6c',
@@ -110,7 +112,8 @@ class TierProfile {
         'lowEndGpu': lowEndGpu,
       };
 
-  String get cacheKey => '$renderer|$sdkInt|$appVersionCode|low=${lowEndGpu ? 1 : 0}';
+  String get cacheKey =>
+      '$renderer|$sdkInt|$appVersionCode|low=${lowEndGpu ? 1 : 0}|tl=4';
 }
 
 class TierBench {
@@ -264,6 +267,24 @@ TierPreset presetForTier(String tier) {
         outputMode: '720',
         fastPath: true,
         forceSdr: false,
+        p5Copy: false,
+      );
+    case 'L5d':
+      return const TierPreset(
+        tier: 'L5d',
+        vo: 'gpu-next',
+        outputMode: '540',
+        fastPath: true,
+        forceSdr: true,
+        p5Copy: false,
+      );
+    case 'L5e':
+      return const TierPreset(
+        tier: 'L5e',
+        vo: 'gpu-next',
+        outputMode: '480',
+        fastPath: true,
+        forceSdr: true,
         p5Copy: false,
       );
     case 'L6a':
@@ -455,9 +476,12 @@ String chooseSdrTier(TierProfile p, TierBench b) {
   if (!p.hevcMain10) return 'L7';
   // Low-end TV GPUs (Mali-G31/G51/G52, Adreno 5xx/60x, PowerVR): the
   // synthetic benchmark overestimates real libplacebo cost badly (e.g. a
-  // Mali-G31 TV scored fast 1440p=68fps but gpu-next P5 at 1080p dropped
-  // ~20 frames/s), so go straight to the legacy vo_gpu 720p single-pass tier.
-  if (p.lowEndGpu) return 'L6a';
+  // Mali-G31 TV scored fast 1440p=68fps). Real playback on that TV measured:
+  // gpu-next SDR 720p ~25fps (smooth), gpu-next P5 fast-path 720p ~18fps /
+  // 540p ~22fps / 480p ~24fps, while legacy vo_gpu was much slower (SDR 720p
+  // ~19fps, P5 720p ~2fps). So low-end uses gpu-next + fast path: SDR 720p,
+  // P5 480p (see chooseP5Tier), HDR/P8 540p.
+  if (p.lowEndGpu) return 'L5c';
   final f1440 = b.fast['1440'] ?? 0;
   final f1080 = b.fast['1080'] ?? 0;
   final f720 = b.fast['720'] ?? 0;
@@ -473,6 +497,9 @@ String chooseSdrTier(TierProfile p, TierBench b) {
 
 String chooseP5Tier(TierProfile p, TierBench b, String sdrTier) {
   if (!p.hevcMain10) return 'L7';
+  // Low-end TV GPUs: P5 needs the DV fast path; 720p measured ~18fps and
+  // 540p ~22fps on Mali-G31, so use 480p (L5e) to stay at 24fps real-time.
+  if (p.lowEndGpu) return 'L5e';
   final copyFps = p.p010 ? b.p010UploadFps4k : b.nv12UploadFps4k;
   var t = sdrTier;
   // Without Y2Y, P5 must go through copy-back; if 4K copy cannot sustain
@@ -495,6 +522,9 @@ TierState buildTierState(TierProfile p, TierBench b, {String override = 'auto'})
     sdr = chooseSdrTier(p, b);
   }
   final p5 = chooseP5Tier(p, b, sdr);
+  // Low-end: HDR/P8 tone mapping is heavier than SDR but lighter than P5;
+  // use the 540p gpu-next fast tier for them.
+  final hdr = p.lowEndGpu ? 'L5d' : sdr;
   return TierState(
     cacheKey: p.cacheKey,
     profile: p,
@@ -502,8 +532,8 @@ TierState buildTierState(TierProfile p, TierBench b, {String override = 'auto'})
     scores: scores,
     tiers: <String, String>{
       'sdr': sdr,
-      'hdr': sdr,
-      'p8': sdr,
+      'hdr': hdr,
+      'p8': hdr,
       'p5': p5,
     },
     override: override,
@@ -511,6 +541,9 @@ TierState buildTierState(TierProfile p, TierBench b, {String override = 'auto'})
 }
 
 String nextLowerTier(String tier) {
+  // L5e (gpu-next fast 480p) is the floor for auto downgrades: the legacy
+  // vo_gpu tiers below it are much slower on low-end Mali TVs.
+  if (tier == 'L5e') return 'L5e';
   final i = kTierLadder.indexOf(tier);
   if (i < 0) return 'L7';
   return i + 1 < kTierLadder.length ? kTierLadder[i + 1] : 'L7';
