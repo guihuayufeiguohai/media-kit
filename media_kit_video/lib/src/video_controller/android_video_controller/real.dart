@@ -256,12 +256,12 @@ class AndroidVideoController extends PlatformVideoController {
     if (_dolbyVisionProfile == 5) {
       // P5 needs raw YUV for IPT decode. Both zero-copy Y2Y and copy-back are
       // candidates: Y2Y is always preferred when the device supports it (it
-      // avoids the 4K P010/NV12 copy); copy is used when Y2Y is unsupported /
-      // failed, or when the tier selects legacy vo_gpu (which has no Y2Y
-      // sampler and decodes IPT in its own single-pass shader).
+      // avoids the P010/NV12 copy-back). Legacy vo_gpu can also consume Y2Y
+      // (its single-pass shader samples the external texture with
+      // __samplerExternal2DY2YEXT), so it only uses copy when the tier asks
+      // for it (L6a) or Y2Y is unsupported / failed at runtime.
       final preset = _tierState != null ? _currentPreset : null;
-      final oldVo = effectiveVo == 'gpu';
-      final forceCopy = (preset?.p5Copy ?? false) || oldVo;
+      final forceCopy = preset?.p5Copy ?? false;
       if (!forceCopy && _yuvTargetSupported && !_y2yFailed) {
         return 'mediacodec';
       }
@@ -336,6 +336,13 @@ class AndroidVideoController extends PlatformVideoController {
         props['target-prim'] = 'bt.709';
         props['target-peak'] = '100';
         props['tone-mapping-mode'] = 'rgb';
+        // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
+        // chain of pow() per pixel at output resolution. Use the cheap
+        // per-channel clip for the vo_gpu tiers (L6a/L6b/L6c) so the
+        // single-pass P5 path stays within the low-end GPU budget.
+        if (preset.vo == 'gpu') {
+          props['tone-mapping'] = 'mobius';
+        }
       }
       await setProperties(props);
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
@@ -362,8 +369,7 @@ class AndroidVideoController extends PlatformVideoController {
     if (_hwdecOverride != null ||
         _dolbyVisionProfile != 5 ||
         !_yuvTargetSupported ||
-        _y2yFailed ||
-        effectiveVo != 'gpu-next') {
+        _y2yFailed) {
       return;
     }
     final attachedWid = wid.value;
