@@ -536,20 +536,34 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                         final isLayer =
                                             mode ==
                                                 VideoOutputMode.metalLayer;
-                                        // In layer mode there is no texture ID;
-                                        // the PlatformView owns the frames.
-                                        if ((id != null || isLayer) &&
+                                        final isPlatformView =
+                                            isLayer ||
+                                            mode ==
+                                                VideoOutputMode.surfaceView;
+                                        // In platform-view mode there is no
+                                        // Flutter texture; the PlatformView
+                                        // owns the frames.
+                                        //
+                                        // PlatformView 模式下不要用 _visible 控制挂载：
+                                        // _visible 跟随 mpv 的 width/height，而 VO 重建
+                                        // （vo=null -> vo=gpu-next）时 width 会短暂变 0，
+                                        // 导致 AndroidView 被移除（SurfaceView 销毁 ->
+                                        // wid=0）又重建（新 Surface -> 新 wid），反过来
+                                        // 再次触发 widListener 重建 VO，形成起播死循环
+                                        // （表现为反复 seek/解码器重启的极度卡顿+条纹）。
+                                        // 让 PlatformView 常驻，只由 rect 决定布局。
+                                        if ((id != null || isPlatformView) &&
                                             rect != null &&
-                                            _visible) {
-                                          // Layer mode: lay the child out in
-                                          // device pixels so the
-                                          // CAMetalLayer drawable is not
-                                          // rect.size * dpr (a 4K video would
-                                          // otherwise get a 5760x3240
-                                          // drawable). FittedBox only uses the
-                                          // child's aspect ratio, so the
-                                          // picture is visually identical.
-                                          final dpr = isLayer
+                                            (isPlatformView || _visible)) {
+                                          // PlatformView modes lay the child
+                                          // out in device pixels so the native
+                                          // surface is rect.size (a 4K video
+                                          // would otherwise get a
+                                          // rect.size * dpr surface). FittedBox
+                                          // only uses the child's aspect ratio,
+                                          // so the picture is visually
+                                          // identical.
+                                          final dpr = isPlatformView
                                               ? MediaQuery.devicePixelRatioOf(
                                                   context,
                                                 )
@@ -569,7 +583,7 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                               children: [
                                                 const SizedBox(),
                                                 Positioned.fill(
-                                                  child: isLayer
+                                                  child: isPlatformView
                                                       ? (notifier.handle != null
                                                           ? _PlatformVideoView(
                                                               handle: notifier
@@ -657,6 +671,19 @@ class _PlatformVideoView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (Platform.isAndroid) {
+      return AndroidView(
+        viewType: 'media_kit_video/video_surface_view',
+        // Only the mpv handle: sizes come through VideoOutput.Resize so there
+        // is a single source of truth.
+        creationParams: {'handle': handle.toString()},
+        creationParamsCodec: const StandardMessageCodec(),
+        layoutDirection: TextDirection.ltr,
+        // Let the Flutter gesture detector above win the arena, otherwise
+        // tap-to-show-controls stops working over the video.
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      );
+    }
     if (!Platform.isIOS) {
       return const SizedBox.shrink();
     }

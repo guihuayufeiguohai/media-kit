@@ -1,5 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- App 内文件浏览（电视无 DocumentsUI 时的回退路径）需要的存储权限。 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <application
+        android:requestLegacyExternalStorage="true"
         android:label="media_kit_simple"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">

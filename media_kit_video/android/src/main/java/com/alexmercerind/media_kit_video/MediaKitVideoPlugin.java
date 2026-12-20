@@ -7,6 +7,8 @@
  */
 package com.alexmercerind.media_kit_video;
 
+import android.content.Context;
+
 import androidx.annotation.NonNull;
 
 import java.util.HashMap;
@@ -23,13 +25,25 @@ import io.flutter.plugin.common.MethodChannel.Result;
 public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
     private MethodChannel channel;
     private VideoOutputManager videoOutputManager;
+    private Context appContext;
 
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding flutterPluginBinding) {
         channel = new MethodChannel(flutterPluginBinding.getBinaryMessenger(), "com.alexmercerind/media_kit_video");
         channel.setMethodCallHandler(this);
+        appContext = flutterPluginBinding.getApplicationContext();
 
         videoOutputManager = new VideoOutputManager(flutterPluginBinding.getTextureRegistry());
+
+        // Android SurfaceView output mode (PlatformView): mpv renders into an
+        // independent SurfaceView layer, bypassing Flutter's texture compositor.
+        try {
+            flutterPluginBinding.getPlatformViewRegistry().registerViewFactory(
+                    "media_kit_video/video_surface_view",
+                    new VideoSurfaceViewFactory(videoOutputManager));
+        } catch (Throwable e) {
+            android.util.Log.e("MediaKitVideoPlugin", "registerViewFactory", e);
+        }
 
     }
 
@@ -68,6 +82,31 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
             }
             case "Utils.IsEmulator": {
                 result.success(Utils.isEmulator());
+                break;
+            }
+            case "Utils.SupportsYuvTarget": {
+                result.success(Utils.supportsYuvTarget());
+                break;
+            }
+            case "Utils.GetGlRenderer": {
+                result.success(Utils.glRenderer());
+                break;
+            }
+            case "Utils.DeviceProfile": {
+                result.success(Utils.deviceProfileJson(appContext));
+                break;
+            }
+            case "Utils.BenchmarkDevice": {
+                result.success(Utils.benchmarkDeviceJson());
+                break;
+            }
+            case "Utils.LoadTierState": {
+                result.success(Utils.loadTierState(appContext));
+                break;
+            }
+            case "Utils.SaveTierState": {
+                Utils.saveTierState(appContext, call.argument("state"));
+                result.success(null);
                 break;
             }
             default: {

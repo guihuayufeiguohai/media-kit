@@ -6,6 +6,7 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -15,6 +16,7 @@ import 'package:media_kit/media_kit.dart';
 
 import 'package:media_kit_video/src/utils/query_decoders.dart';
 import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
+import 'package:media_kit_video/src/video_controller/android_video_controller/device_tier.dart';
 
 /// {@template android_video_controller}
 ///
@@ -46,15 +48,46 @@ class AndroidVideoController extends PlatformVideoController {
     }
   }
 
+  /// 减负 4K 测试开关：true 时 SurfaceView 渲染原生 4K，同时给 libplacebo
+  /// 减负（关 dither、轻量 tone map、关峰值计算），验证能否逼近 mdk 的
+  /// 4K 流畅度。false 时回到「渲染 cap 到屏幕分辨率」的稳定方案。
+  ///
+  /// 实测结论（Adreno 660）：减负后 GPU 仍 100%、fdrops 持续上涨，说明
+  /// 4K 瓶颈不在 dither/tone map 算法，而是 libplacebo 的多 pass 渲染
+  /// 架构 + DV reshape 在 4K 像素下的固有开销。mdk 用单 pass 自研 shader
+  /// 才能 4K 流畅。故保持 cap 到屏幕分辨率的稳定方案。
+  static const bool _lightweight4k = false;
+
   /// Caps the mpv output surface to the physical display size.
   ///
   /// media_kit used to render at the *video* size (e.g. 3840x2160 for 4K),
-  /// which makes libplacebo tone map/dither four times more pixels than the
-  /// screen can show and makes Flutter's raster thread composite a 4K external
-  /// texture. Rendering at the display size keeps the same visual result while
-  /// cutting GPU cost dramatically on mobile.
+  /// which makes libplacebo tone map/dither/reshape four times more pixels
+  /// than the screen can show. Rendering at the display size keeps the same
+  /// visual result while cutting GPU cost dramatically on mobile.
+  ///
+  /// This applies to every output mode (texture and SurfaceView alike): the
+  /// 4K Y2Y + SurfaceView path still has to run the full Dolby Vision reshape
+  /// + tone mapping per pixel on the GPU, and rendering those 8.3M pixels at
+  /// 24fps exceeds the Adreno 660 budget. Capping to the panel's physical
+  /// width drops that to ~1.1M pixels and removes the frame-drops / slow-motion.
   (int, int) _capToDisplay(int width, int height) {
     if (width <= 1 || height <= 1) {
+      return (width, height);
+    }
+    if (_lowEndGpu && mode.value == VideoOutputMode.surfaceView) {
+      // 极低端 GPU（Mali-G31 等，1-3 核）：libplacebo 的多 pass 渲染连
+      // 1080p SDR 都扛不住（实测 fdrops 每秒 +1~2），渲染分辨率再 cap 到
+      // 720p，SurfaceFlinger 缩放到屏幕显示。
+      const maxW = 1280.0;
+      const maxH = 720.0;
+      final scale = math.min(1.0, math.min(maxW / width, maxH / height));
+      if (scale >= 0.999) {
+        return (width, height);
+      }
+      return ((width * scale).round(), (height * scale).round());
+    }
+    if (_lightweight4k && mode.value == VideoOutputMode.surfaceView) {
+      // 减负 4K 测试：SurfaceView 直出，渲染原生 4K 交给 SurfaceFlinger 缩放。
       return (width, height);
     }
     final views = WidgetsBinding.instance.platformDispatcher.views;
@@ -75,74 +108,376 @@ class AndroidVideoController extends PlatformVideoController {
     return ((width * scale).round(), (height * scale).round());
   }
 
+  /// 输出规格（渲染分辨率 / mpv `android-surface-size`）。
+  ///
+  /// 'auto'     跟随当前屏幕方向下的物理分辨率（默认，等同之前的行为）
+  /// 'original' 视频原始分辨率（4K 视频输出 3840x2160）
+  /// '2160' / '1440' / '1080' / '720' 固定输出高度，宽度按视频宽高比
+  static const List<String> outputSizeModes = <String>[
+    'auto',
+    'original',
+    '2160',
+    '1440',
+    '1080',
+    '720',
+    '540',
+    '480',
+  ];
+  String _outputMode = 'auto';
+
+  String get outputMode => _outputMode;
+
+  /// Effective output mode: explicit user selection wins, otherwise the auto
+  /// tier preset (e.g. 1440p / 1080p / 720p / 540p).
+  String get _effectiveOutputMode {
+    if (_outputMode != 'auto') return _outputMode;
+    if (_tierState != null) return _currentPreset.outputMode;
+    return 'auto';
+  }
+
+  /// 计算 mpv/渲染输出尺寸。
+  (int, int) _resolveOutputSize(int width, int height) {
+    if (width <= 1 || height <= 1) {
+      return (width, height);
+    }
+    final mode = _effectiveOutputMode;
+    if (mode == 'original') {
+      return (width, height);
+    }
+    final target = int.tryParse(mode);
+    if (target != null && target > 1) {
+      var w = (width * target / height).round();
+      if (w.isOdd) {
+        w += 1; // 偶数宽度，避免 YUV 4:2:0 采样错位
+      }
+      return (w < 2 ? 2 : w, target);
+    }
+    return _capToDisplay(width, height);
+  }
+
+  /// 切换输出规格（支持播放中调用；需要时重建 VO 的 android buffer 几何）。
+  Future<void> setOutputSizeMode(String mode) async {
+    if (!outputSizeModes.contains(mode)) {
+      return;
+    }
+    _outputMode = mode;
+    debugPrint('media_kit: output mode=$mode');
+    await lock.synchronized(() async {
+      final r = rect.value;
+      if (r == null) {
+        return;
+      }
+      final width = r.width.toInt();
+      final height = r.height.toInt();
+      if (width <= 1 || height <= 1) {
+        return;
+      }
+      final handle = await player.handle;
+      final (sw, sh) = _resolveOutputSize(width, height);
+      final surfaceSize = '${sw}x$sh';
+      if (_surfaceSize != surfaceSize) {
+        _surfaceSize = surfaceSize;
+        // 触发 mpv VOCTRL_EXTERNAL_RESIZE → android_reconfig 按新尺寸
+        // 重设 ANativeWindow buffer 几何与 swapchain。
+        await setProperty('android-surface-size', surfaceSize);
+      }
+      await _channel.invokeMethod(
+        'VideoOutputManager.SetSurfaceSize',
+        {
+          'handle': handle.toString(),
+          'width': sw.toString(),
+          'height': sh.toString(),
+        },
+      );
+    });
+  }
+
   /// Last `android-surface-size` pushed to mpv.
   String? _surfaceSize;
 
-  /// `hwdec` currently in effect: Profile 5 forces software decoding.
-  String get _effectiveHwdec =>
-      _dolbyVisionSoftware ? 'no' : configuration.hwdec!;
+  /// `hwdec` currently in effect.
+  ///
+  /// Dolby Vision Profile 5 prefers the Y2Y zero-copy path (`mediacodec`):
+  /// the aimagereader mpv plugin samples the MediaCodec external texture with
+  /// `__samplerExternal2DY2YEXT` (GL_EXT_YUV_target), so the frame stays in
+  /// the 10-bit YUV domain and libplacebo applies the IPT-PQ-C2 reshaping on
+  /// the GPU without a P010 copy-back. Devices without GL_EXT_YUV_target fall
+  /// back to `mediacodec-copy` (P010 byte-buffer output, still hardware
+  /// decoded); that path also stays as the retry when Y2Y fails to start.
+  bool _yuvTargetSupported = false;
+
+  /// Set when the Y2Y zero-copy decoder failed to initialize at runtime, so
+  /// subsequent reconfigurations stick to the `mediacodec-copy` fallback.
+  bool _y2yFailed = false;
+
+  /// Whether the GPU is too weak to run libplacebo's 4K Dolby Vision reshape
+  /// + HDR tone mapping. Low-end GPUs (Mali-G31/G5x/G7x on TV boxes, Adreno
+  /// 5xx/6xx) get an SDR render path so playback stays smooth with correct
+  /// color instead of dropping frames or going green.
+  bool _lowEndGpu = false;
+
+  static bool _isLowEndGpu(String renderer) {
+    final r = renderer.toLowerCase();
+    // Mali-G31/G51/G52/G71/G72 are 1-3 core GPUs found on cheap TV boxes.
+    if (r.contains('mali-g31') ||
+        r.contains('mali-g51') ||
+        r.contains('mali-g52') ||
+        r.contains('mali-g71') ||
+        r.contains('mali-g72') ||
+        r.contains('mali-t720') ||
+        r.contains('mali-t760') ||
+        r.contains('mali-t820') ||
+        r.contains('mali-t830')) {
+      return true;
+    }
+    // Adreno 5xx and low-end 6xx (610/612/615/616/618/620) are too slow.
+    if (r.contains('adreno (tm) 5')) {
+      return true;
+    }
+    if (r.contains('adreno (tm) 60') ||
+        r.contains('adreno (tm) 61') ||
+        r.contains('adreno (tm) 62')) {
+      return true;
+    }
+    // PowerVR (cheap boxes / old TVs).
+    if (r.contains('powervr')) {
+      return true;
+    }
+    return false;
+  }
+
+  String get _effectiveHwdec {
+    if (_hwdecOverride != null) {
+      return _hwdecOverride!;
+    }
+    if (_dolbyVisionSoftware) {
+      return 'no';
+    }
+    if (_dolbyVisionProfile == 5) {
+      // P5 needs raw YUV for IPT decode. Both zero-copy Y2Y and copy-back are
+      // candidates: Y2Y is always preferred when the device supports it (it
+      // avoids the 4K P010/NV12 copy); copy is used when Y2Y is unsupported /
+      // failed, or when the tier selects legacy vo_gpu (which has no Y2Y
+      // sampler and decodes IPT in its own single-pass shader).
+      final preset = _tierState != null ? _currentPreset : null;
+      final oldVo = effectiveVo == 'gpu';
+      final forceCopy = (preset?.p5Copy ?? false) || oldVo;
+      if (!forceCopy && _yuvTargetSupported && !_y2yFailed) {
+        return 'mediacodec';
+      }
+      return 'mediacodec-copy';
+    }
+    return configuration.hwdec!;
+  }
 
   /// Listener for updating the --wid property.
   Future<void> widListener() {
     return lock.synchronized(() async {
+      final widValue = wid.value?.toString() ?? '0';
+      if (widValue == '0') {
+        // Surface detached (background, fullscreen route swap, rotation...).
+        // Only release the VO here. Do NOT (re)apply `hwdec`: with vo=null
+        // the MediaCodec hardware decoder cannot create its device and
+        // `hwdec-current` briefly reports "no"/empty, which _verifyHwdec()
+        // used to misread as a broken Y2Y path and then stick the whole
+        // session to mediacodec-copy (P010). The next SurfaceView's
+        // widListener() re-applies hwdec together with the new VO.
+        await setProperty('vo', 'null');
+        await setProperty('wid', '0');
+        return;
+      }
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
       // `0x0` means "use the ANativeWindow size"; it avoids pinning a 1x1
       // surface when the size is not known yet.
       final (surfaceWidth, surfaceHeight) =
-          width <= 1 || height <= 1 ? (0, 0) : _capToDisplay(width, height);
+          width <= 1 || height <= 1 ? (0, 0) : _resolveOutputSize(width, height);
       final surfaceSize = [surfaceWidth, surfaceHeight].join('x');
       _surfaceSize = surfaceSize;
       final androidSurfaceSizeValue = surfaceSize;
-      final widValue = wid.value?.toString() ?? '0';
       // When --wid is 0, vo=null is required to avoid SIGSEGV.
-      final voValue = widValue == '0' ? 'null' : effectiveVo;
-      final vidValue = widValue == '0' ? 'no' : 'auto';
+      final voValue = effectiveVo;
+      final vidValue = 'auto';
+      final preset = _tierState != null ? _currentPreset : null;
       // It is important to re-initialize --vo after --android-surface-size.
       await setProperty('vo', 'null');
       // `gpu-api=opengl` + `gpu-context=android` are re-applied together with
       // `vo` so a surface change (rotation / resize) cannot leave gpu-next
       // probing the Vulkan Android context, which has no MediaCodec interop.
-      await setProperties(
-        {
-          // ORDER IS IMPORTANT.
-          'android-surface-size': androidSurfaceSizeValue,
-          'wid': widValue,
-          'gpu-api': 'opengl',
-          'gpu-context': 'android',
-          'vo': voValue,
-          // `hwdec` must be applied *after* the VO exists: the MediaCodec
-          // zero-copy interop (`aimagereader`) is registered by the VO, and
-          // setting hwdec before that makes FFmpeg fail with
-          // "Both surface and native_window are NULL" and stick to software
-          // decoding for the whole file.
-          'hwdec': _effectiveHwdec,
-          // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
-          // Not doing so causes error "Could not open codec." & video never gets rendered.
-          if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
-        },
-      );
+      final Map<String, String> props = <String, String>{
+        // ORDER IS IMPORTANT.
+        'android-surface-size': androidSurfaceSizeValue,
+        'wid': widValue,
+        'gpu-api': 'opengl',
+        'gpu-context': 'android',
+        'vo': voValue,
+        // `hwdec` must be applied *after* the VO exists: the MediaCodec
+        // zero-copy interop (`aimagereader`) is registered by the VO, and
+        // setting hwdec before that makes FFmpeg fail with
+        // "Both surface and native_window are NULL" and stick to software
+        // decoding for the whole file.
+        'hwdec': _effectiveHwdec,
+        // Dolby Vision fast path (libplacebo): tone map DV per-channel in
+        // PQ RGB instead of the IPT round trip + gamut 3DLUT. mpv only
+        // applies it to PL_COLOR_SYSTEM_DOLBYVISION frames, so HDR10/HLG/
+        // HDR10+/SDR rendering is untouched.
+        'dovi-fast-path': (_doviFastUserSet
+                ? (_doviFastPath == 'yes')
+                : (preset?.fastPath ?? true))
+            ? 'yes'
+            : 'no',
+        'dovi-fast-gamut': _doviFastUserSet ? _doviFastGamut : 'off',
+        // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
+        // Not doing so causes error "Could not open codec." & video never gets rendered.
+        if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
+      };
+      if (preset != null && preset.forceSdr && _colorOverride == null) {
+        props['target-trc'] = 'gamma2.2';
+        props['target-prim'] = 'bt.709';
+        props['target-peak'] = '100';
+        props['tone-mapping-mode'] = 'rgb';
+      }
+      await setProperties(props);
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
       // without jumping the user to the start of the media.
       final currentPosition = player.state.position;
       await player.seek(currentPosition);
+      _verifyHwdec();
     });
+  }
+
+  /// Confirms the selected hwdec actually came up.
+  ///
+  /// If the Y2Y zero-copy path (`mediacodec` + aimagereader) failed to
+  /// initialize, mpv silently falls back to software decoding
+  /// (`hwdec-current = no`). Retry with the P010 copy-back decoder so Dolby
+  /// Vision still runs in hardware.
+  ///
+  /// Only a verdict taken while the VO is attached to the *same* surface is
+  /// meaningful: when the SurfaceView is destroyed (background / fullscreen
+  /// route swap) mpv has vo=null, the MediaCodec device cannot be created and
+  /// `hwdec-current` reads "no"/empty. That is not a Y2Y failure; treating it
+  /// as one permanently downgraded playback to mediacodec-copy (P010).
+  Future<void> _verifyHwdec() async {
+    if (_hwdecOverride != null ||
+        _dolbyVisionProfile != 5 ||
+        !_yuvTargetSupported ||
+        _y2yFailed ||
+        effectiveVo != 'gpu-next') {
+      return;
+    }
+    final attachedWid = wid.value;
+    if (attachedWid == null || attachedWid == 0) {
+      return;
+    }
+    await Future.delayed(const Duration(seconds: 2));
+    if (_dolbyVisionProfile != 5 || _y2yFailed) {
+      return;
+    }
+    // Surface went away or swapped while waiting: this attempt says nothing
+    // about Y2Y support, and the next widListener() schedules a fresh check.
+    if (wid.value != attachedWid) {
+      return;
+    }
+    try {
+      final vo = (await platform.getProperty(
+        'vo',
+        waitForInitialization: false,
+      ))
+          .trim();
+      if (vo == 'null' || vo.isEmpty) {
+        return;
+      }
+      final current = (await platform.getProperty(
+        'hwdec-current',
+        waitForInitialization: false,
+      ))
+          .trim();
+      // Re-check after the async property reads: a surface change could have
+      // happened in between.
+      if (wid.value != attachedWid || _dolbyVisionProfile != 5) {
+        return;
+      }
+      if (current == 'no' || current.isEmpty) {
+        debugPrint(
+          'media_kit: Y2Y hwdec did not initialize '
+          '(hwdec-current="$current"), falling back to mediacodec-copy',
+        );
+        _y2yFailed = true;
+        await lock.synchronized(() async {
+          if (wid.value != null && wid.value != 0) {
+            await setProperty('hwdec', _effectiveHwdec);
+          }
+        });
+      }
+    } catch (_) {}
   }
 
   /// Dolby Vision profile of the currently playing video track (`0` = not
   /// Dolby Vision, `5` = IPT-PQ-C2, `8` = HDR10-compatible base layer, ...).
   int? _dolbyVisionProfile;
 
-  /// Whether Dolby Vision Profile 5 forced software decoding for this title.
+  /// Whether Dolby Vision Profile 5 forces software decoding.
+  ///
+  /// Now that the library ships the `mediacodec_dovi` FFmpeg patch, Profile 5
+  /// plays on the zero-copy MediaCodec hardware path by default (libplacebo
+  /// does the IPT-PQ-C2 reshaping using the RPU that the patch re-attaches to
+  /// hardware frames). `_dolbyVisionSoftware` is kept only as an opt-in
+  /// software fallback, e.g. for a build without the RPU patch.
   bool _dolbyVisionSoftware = false;
 
-  /// `hwdec` / `vo` values to restore once the Profile 5 stream is replaced.
-  String? _savedHwdec;
-  String? _savedVo;
+  /// Runtime debug overrides from the test app's settings panel.
+  /// null means the default automatic behaviour.
+  String? _voOverride;
+  String? _hwdecOverride;
+  String? _colorOverride;
 
-  /// The `--vo` currently in effect (accounts for the Dolby Vision switch).
-  String get effectiveVo =>
-      _dolbyVisionSoftware ? 'gpu-next' : configuration.vo!;
+  /// Auto tier state (profile + benchmark + scores + per-content tiers).
+  TierState? _tierState;
+  TierProfile? _profile;
+  String _tierOverride = 'auto';
+  bool _doviFastUserSet = false;
+
+  /// Runtime downgrade monitor.
+  Timer? _tierMonitor;
+  bool _tierTickBusy = false;
+  int _tierBadWindows = 0;
+  int _tierDowngrades = 0;
+  Duration _tierLastPos = Duration.zero;
+  int _tierGraceUntilMs = 0;
+  double _lastFd = 0;
+  double _lastVd = 0;
+
+  String get _currentTier {
+    final st = _tierState;
+    if (st == null) return 'L5a';
+    return st.tierForContent(dvProfile: _dolbyVisionProfile);
+  }
+
+  TierPreset get _currentPreset => presetForTier(_currentTier);
+
+  /// DV 快速路径模式（off/basic/soft/lut）记录在 controller 上：widListener
+  /// 在进/退全屏、旋转等 surface 变化时会重新下发属性，必须沿用用户选择，
+  /// 否则会被重置回默认的 basic。
+  String _doviFastPath = 'yes';
+  String _doviFastGamut = 'off';
+
+  /// The `--vo` currently in effect (accounts for the Dolby Vision switch
+  /// and the explicit runtime override).
+  String get effectiveVo {
+    if (_voOverride != null) return _voOverride!;
+    if (_dolbyVisionSoftware) return 'gpu-next';
+    if (_tierState != null) return _currentPreset.vo;
+    return configuration.vo!;
+  }
+
+  /// Whether the video is high-frame-rate (> 40fps, e.g. 59.94fps).
+  ///
+  /// No longer used to force `mediacodec-copy`: the pink flashes on 59.94fps
+  /// P5 were caused by the mediacodec_dovi RPU pairing bug (fixed in libmpv
+  /// v0.4.0), not by the Y2Y AImageReader path (copy flashed too). Kept for
+  /// diagnostics only.
+  bool _highFps = false;
 
   /// [StreamSubscription] for listening to track changes.
   StreamSubscription<Tracks>? tracksSubscription;
@@ -166,48 +501,179 @@ class AndroidVideoController extends PlatformVideoController {
     } catch (_) {
       profile = null;
     }
-    if (profile == _dolbyVisionProfile) {
+    bool highFps = false;
+    try {
+      final value = await platform.getProperty(
+        'container-fps',
+        waitForInitialization: false,
+      );
+      final fps = double.tryParse(value.trim());
+      highFps = fps != null && fps > 40.0;
+    } catch (_) {
+      highFps = false;
+    }
+    if (profile == _dolbyVisionProfile && highFps == _highFps) {
       return;
     }
     _dolbyVisionProfile = profile;
+    _highFps = highFps;
+    await _publishTierProps();
     await applyDolbyVisionProfile();
   }
 
-  /// Toggles between the zero-copy MediaCodec hardware path and software
-  /// decoding + libplacebo (which applies the Dolby Vision reshaping itself).
+  /// Keeps the renderer on the zero-copy MediaCodec hardware path for Dolby
+  /// Vision playback.
   ///
-  /// Everything happens automatically: the app never has to inspect the file
-  /// or pick a VO per title.
+  /// With the `mediacodec_dovi` FFmpeg patch, Profile 5 no longer needs
+  /// software decoding: the RPU is parsed in FFmpeg and attached to the
+  /// hardware-frame side data, so libplacebo under `vo=gpu-next` applies the
+  /// IPT-PQ-C2 reshaping with correct colours. We simply make sure we stay on
+  /// `gpu-next` (which does the DV reshape) and hardware decode. Everything
+  /// happens automatically: the app never has to inspect the file or pick a
+  /// VO per title.
   Future<void> applyDolbyVisionProfile() async {
     // Only manage the platform default VOs; a caller explicitly asking for
     // e.g. `mediacodec_embed` or a custom VO keeps full control.
-    final vo = configuration.vo ?? 'gpu-next';
+    final vo = effectiveVo;
     if (vo != 'gpu' && vo != 'gpu-next') {
       return;
     }
-    final wantSoftware = _dolbyVisionProfile == 5;
     await lock.synchronized(() async {
-      if (wantSoftware == _dolbyVisionSoftware) {
+      // Before the surface exists the hwdec must not be touched: it is applied
+      // by widListener() (via _effectiveHwdec) once the VO exists. `wid.value`
+      // is 0 (not null) while the SurfaceView is detached, so test both.
+      if (wid.value == null || wid.value == 0) {
         return;
       }
-      if (wantSoftware) {
-        _savedHwdec = configuration.hwdec;
-        _savedVo = effectiveVo;
-        // Profile 5 needs libplacebo + FFmpeg's DOVI metadata.
-        await setProperty('hwdec', 'no');
-        if (effectiveVo != 'gpu-next') {
-          await setProperty('vo', 'gpu-next');
-        }
-        debugPrint(
-          'media_kit: Dolby Vision Profile 5 detected, using software decoding + libplacebo.',
-        );
-      } else {
-        await setProperty('hwdec', _savedHwdec ?? configuration.hwdec!);
-        if (effectiveVo != (_savedVo ?? 'gpu-next')) {
-          await setProperty('vo', _savedVo ?? 'gpu-next');
-        }
+      await setProperty('hwdec', _effectiveHwdec);
+    });
+    _verifyHwdec();
+  }
+
+  /// 测试/诊断：切到软解（hwdec=no）或恢复自动硬解。
+  ///
+  /// 软解走 mpv 内置的 FFmpeg `hevcdec`（原生解析并附带 DV RPU，不经过
+  /// `mediacodec_dovi` 补丁、AImageReader 零拷贝和 Y2Y），用于区分 P5/P8
+  /// 的颜色异常出在解码/RPU 路径还是 libplacebo 渲染侧。
+  Future<void> setSoftwareDecode(bool enabled) async {
+    _dolbyVisionSoftware = enabled;
+    debugPrint('media_kit: setSoftwareDecode($enabled)');
+    await applyDolbyVisionProfile();
+  }
+
+  // ---------------------------------------------------------------------
+  // 运行时调试开关（测试 App 的设置面板）：
+  //   VO:          gpu-next / gpu
+  //   hwdec:       auto / no / mediacodec (Y2Y) / mediacodec-copy (P010)
+  //   像素格式:     auto / nv12 / p010（通过 vf=format=... 强制转换）
+  //   色彩输出:     auto / sdr（bt.709, gamma2.2, 100nits）/ hdr（pq, bt.2020, 1000nits）
+  // ---------------------------------------------------------------------
+
+  /// Switches `--vo` at runtime ('auto' restores the configuration default).
+  Future<void> setVideoOutput(String vo) async {
+    final next = (vo.isEmpty || vo == 'auto') ? null : vo;
+    if (next == _voOverride) {
+      return;
+    }
+    _voOverride = next;
+    debugPrint('media_kit: vo override=${next ?? 'auto'}');
+    final attached = wid.value;
+    if (attached != null && attached != 0) {
+      // widListener tears down the VO, re-applies the new one on the same
+      // surface and seeks back to the current position.
+      await widListener();
+    }
+  }
+
+  /// Switches `--hwdec` at runtime ('auto' restores the automatic selection).
+  Future<void> setHwdecMode(String mode) async {
+    final next = (mode.isEmpty || mode == 'auto') ? null : mode;
+    _hwdecOverride = next;
+    if (next == null) {
+      // Let the automatic Y2Y check run again after returning to auto.
+      _y2yFailed = false;
+    }
+    debugPrint('media_kit: hwdec mode=${next ?? 'auto'}');
+    final attached = wid.value;
+    if (attached == null || attached == 0) {
+      return;
+    }
+    await lock.synchronized(() async {
+      await setProperty('hwdec', _effectiveHwdec);
+    });
+    if (next == null) {
+      _verifyHwdec();
+    }
+  }
+
+  /// 切换 Dolby Vision 快速路径色域方案：off/basic/soft/lut。
+  /// 同时记录到 controller，widListener 重建 VO 时继续沿用该选择。
+  Future<void> setDoviFastMode(String mode) async {
+    final m = mode.isEmpty ? 'basic' : mode;
+    _doviFastUserSet = true;
+    _doviFastPath = m == 'off' ? 'no' : 'yes';
+    _doviFastGamut = m == 'soft' ? 'soft' : (m == 'lut' ? 'lut' : 'off');
+    debugPrint(
+      'media_kit: dovi fast mode=$m '
+      '(path=$_doviFastPath gamut=$_doviFastGamut)',
+    );
+    await lock.synchronized(() async {
+      await setProperty('dovi-fast-path', _doviFastPath);
+      await setProperty('dovi-fast-gamut', _doviFastGamut);
+    });
+  }
+
+  /// Forces the decoded/transferred software frame format with an FFmpeg
+  /// `format` video filter: 'auto' clears it, 'nv12' = 8-bit, 'p010' = 10-bit.
+  /// This is a diagnostic switch: it forces a copy/convert (breaks the Y2Y
+  /// zero-copy path) and reloads the video chain.
+  Future<void> setPixelFormat(String mode) async {
+    final m = mode.isEmpty ? 'auto' : mode;
+    String vf = '';
+    if (m == 'nv12') {
+      vf = 'format=nv12';
+    } else if (m == 'p010') {
+      vf = 'format=p010le';
+    }
+    debugPrint('media_kit: pixel format=$m vf=$vf');
+    await setProperty('vf', vf);
+  }
+
+  /// Overrides the target colour space of libplacebo output:
+  /// 'auto' = libplacebo default (SDR bt.709 for this GL surface),
+  /// 'sdr' = pinned bt.709/gamma2.2/100nits,
+  /// 'hdr' = PQ/BT.2020/1000nits target (experimental, for A/B colour tests).
+  Future<void> setTargetColorspace(String mode) async {
+    final m = mode.isEmpty ? 'auto' : mode;
+    _colorOverride = m == 'auto' ? null : m;
+    final Map<String, String> props;
+    switch (m) {
+      case 'sdr':
+        props = const <String, String>{
+          'target-trc': 'gamma2.2',
+          'target-prim': 'bt.709',
+          'target-peak': '100',
+        };
+        break;
+      case 'hdr':
+        props = const <String, String>{
+          'target-trc': 'pq',
+          'target-prim': 'bt.2020',
+          'target-peak': '1000',
+        };
+        break;
+      default:
+        props = const <String, String>{
+          'target-trc': 'auto',
+          'target-prim': 'auto',
+          'target-peak': 'auto',
+        };
+    }
+    debugPrint('media_kit: target colorspace=$m');
+    await lock.synchronized(() async {
+      for (final entry in props.entries) {
+        await setProperty(entry.key, entry.value);
       }
-      _dolbyVisionSoftware = wantSoftware;
     });
   }
 
@@ -220,6 +686,10 @@ class AndroidVideoController extends PlatformVideoController {
     super.configuration,
   ) {
     wid.addListener(widListener);
+    _tierMonitor = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _tierTick(),
+    );
     tracksSubscription = player.stream.tracks.listen(
       (_) => refreshDolbyVision(),
     );
@@ -249,7 +719,7 @@ class AndroidVideoController extends PlatformVideoController {
           }
 
           final handle = await player.handle;
-          final (surfaceWidth, surfaceHeight) = _capToDisplay(width, height);
+          final (surfaceWidth, surfaceHeight) = _resolveOutputSize(width, height);
           final surfaceSize = '${surfaceWidth}x$surfaceHeight';
           if (_surfaceSize != surfaceSize) {
             _surfaceSize = surfaceSize;
@@ -280,6 +750,245 @@ class AndroidVideoController extends PlatformVideoController {
         });
       },
     );
+  }
+
+  // ---------------------------------------------------------------------
+  // Auto tier: profile + synthetic benchmark -> score -> per-content tier.
+  // ---------------------------------------------------------------------
+
+  Future<void> _initAutoTier() async {
+    try {
+      String profRaw = '{}';
+      try {
+        profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
+      } catch (_) {}
+      final prof = TierProfile.fromJson(
+        (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
+      );
+      _profile = prof;
+      TierState? cached;
+      try {
+        final raw = await _channel.invokeMethod('Utils.LoadTierState') ?? '';
+        cached = parseTierState('$raw');
+      } catch (_) {
+        cached = null;
+      }
+      if (cached != null && cached.cacheKey == prof.cacheKey) {
+        _tierState = cached;
+        _tierOverride = cached.override;
+        debugPrint('media_kit: tier cache hit: ${cached.summary()}');
+      } else {
+        await _runBenchmarkInternal();
+      }
+      await _publishTierProps();
+    } catch (e) {
+      debugPrint('media_kit: auto tier init failed: $e');
+    }
+  }
+
+  Future<void> _runBenchmarkInternal() async {
+    String profRaw = '{}';
+    try {
+      profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
+    } catch (_) {}
+    final prof = TierProfile.fromJson(
+      (jsonDecode('$profRaw') as Map).cast<String, dynamic>(),
+    );
+    _profile = prof;
+    String benchRaw = '{}';
+    try {
+      benchRaw = await _channel.invokeMethod('Utils.BenchmarkDevice') ?? '{}';
+    } catch (e) {
+      debugPrint('media_kit: benchmark failed: $e');
+    }
+    final bench = TierBench.fromJson(
+      (jsonDecode('$benchRaw') as Map).cast<String, dynamic>(),
+    );
+    final st = buildTierState(prof, bench, override: _tierOverride);
+    _tierState = st;
+    debugPrint(
+      'media_kit: tier bench fast=${bench.fast} full=${bench.full} '
+      'nv12Up=${bench.nv12UploadFps4k} p010Up=${bench.p010UploadFps4k} '
+      'err=${bench.error}',
+    );
+    debugPrint('media_kit: tier state: ${st.summary()}');
+    await _saveTierState();
+  }
+
+  Future<void> _saveTierState() async {
+    final st = _tierState;
+    if (st == null) return;
+    try {
+      await _channel.invokeMethod('Utils.SaveTierState', {
+        'state': jsonEncode(st.toJson()),
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _publishTierProps() async {
+    final st = _tierState;
+    if (st == null) return;
+    try {
+      await setProperty('user-data/tier', _currentTier);
+      await setProperty(
+        'user-data/tier-score',
+        st.scores.total.toStringAsFixed(0),
+      );
+    } catch (_) {}
+  }
+
+  /// Returns current tier info as JSON for the test app settings panel.
+  Future<String> getTierInfoJson() async {
+    final st = _tierState;
+    if (st == null) {
+      return jsonEncode(<String, dynamic>{'ready': false});
+    }
+    final preset = _currentPreset;
+    return jsonEncode(<String, dynamic>{
+      'ready': true,
+      'tier': _currentTier,
+      'summary': st.summary(),
+      'tiers': st.tiers,
+      'override': st.override,
+      'scores': st.scores.toJson(),
+      'bench': st.bench.toJson(),
+      'profile': st.profile.toJson(),
+      'preset': <String, dynamic>{
+        'vo': preset.vo,
+        'output': preset.outputMode,
+        'fastPath': preset.fastPath,
+        'forceSdr': preset.forceSdr,
+        'p5Copy': preset.p5Copy,
+      },
+      'hwdec': _effectiveHwdec,
+      'vo': effectiveVo,
+    });
+  }
+
+  /// Manual tier override ('auto' restores automatic selection).
+  Future<void> setTierOverride(String tier) async {
+    final next =
+        (tier == 'auto' || !kTierLadder.contains(tier)) ? 'auto' : tier;
+    _tierOverride = next;
+    final st = _tierState;
+    if (st != null) {
+      _tierState = st.copyWith(override: next);
+      await _saveTierState();
+      await _publishTierProps();
+      debugPrint('media_kit: tier override=$next -> ${_currentTier}');
+      if (wid.value != null && wid.value != 0) {
+        await widListener();
+      }
+    }
+  }
+
+  /// Re-runs the device benchmark and recomputes all tiers.
+  Future<void> rerunBenchmark() async {
+    await _runBenchmarkInternal();
+    await _publishTierProps();
+    if (wid.value != null && wid.value != 0) {
+      await widListener();
+    }
+  }
+
+  Future<void> _tierTick() async {
+    if (_tierTickBusy) return;
+    final st = _tierState;
+    if (st == null || st.override != 'auto' || _tierDowngrades >= 4) return;
+    if (wid.value == null || wid.value == 0) return;
+    if (!player.state.playing) {
+      _tierBadWindows = 0;
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final pos = player.state.position;
+    final jump = (pos - _tierLastPos).inMilliseconds.abs() > 2500;
+    _tierLastPos = pos;
+    if (jump || _tierGraceUntilMs == 0) {
+      // Ignore the first 2 seconds after start/seek: startup drops and seek
+      // reconfiguration are not real playback stalls.
+      _tierGraceUntilMs = nowMs + 2000;
+      _tierBadWindows = 0;
+      _lastFd = 0;
+      _lastVd = 0;
+      return;
+    }
+    if (nowMs < _tierGraceUntilMs) return;
+    _tierTickBusy = true;
+    try {
+      final fd = double.tryParse((await platform.getProperty(
+        'frame-drop-count',
+        waitForInitialization: false,
+      ))
+              .trim()) ??
+          0;
+      final vfps = double.tryParse((await platform.getProperty(
+        'estimated-vf-fps',
+        waitForInitialization: false,
+      ))
+              .trim()) ??
+          0;
+      final cfps = double.tryParse((await platform.getProperty(
+        'container-fps',
+        waitForInitialization: false,
+      ))
+              .trim()) ??
+          0;
+      final vd = double.tryParse((await platform.getProperty(
+        'decoder-frame-drop-count',
+        waitForInitialization: false,
+      ))
+              .trim()) ??
+          0;
+      final dFd = _lastFd > 0 ? fd - _lastFd : 0.0;
+      final dVd = _lastVd > 0 ? vd - _lastVd : 0.0;
+      _lastFd = fd;
+      _lastVd = vd;
+      final slow = cfps > 1 && vfps > 0 && vfps < cfps * 0.9;
+      final bad = dFd >= 2 || dVd >= 2 || slow;
+      if (bad) {
+        _tierBadWindows++;
+      } else {
+        _tierBadWindows = 0;
+      }
+      if (_tierBadWindows >= 3) {
+        _tierBadWindows = 0;
+        await _downgradeTier();
+      }
+    } catch (_) {
+    } finally {
+      _tierTickBusy = false;
+    }
+  }
+
+  Future<void> _downgradeTier() async {
+    final st = _tierState;
+    if (st == null) return;
+    final dv = _dolbyVisionProfile;
+    final key = dv == 5 ? 'p5' : (dv == 8 ? 'p8' : 'sdr');
+    final cur = st.tiers[key] ?? st.tiers['sdr'] ?? 'L7';
+    final next = nextLowerTier(cur);
+    if (next == cur) return;
+    final tiers = Map<String, String>.from(st.tiers);
+    tiers[key] = next;
+    if (key == 'sdr') {
+      tiers['hdr'] = next;
+      tiers['p8'] = next;
+    }
+    _tierState = st.copyWith(tiers: tiers);
+    _tierDowngrades++;
+    debugPrint(
+      'media_kit: tier downgrade $key $cur -> $next '
+      '(fd=$_lastFd vd=$_lastVd)',
+    );
+    await _saveTierState();
+    await _publishTierProps();
+    _tierGraceUntilMs = DateTime.now().millisecondsSinceEpoch + 2500;
+    _lastFd = 0;
+    _lastVd = 0;
+    if (wid.value != null && wid.value != 0) {
+      await widListener();
+    }
   }
 
   /// {@macro android_video_controller}
@@ -341,6 +1050,37 @@ class AndroidVideoController extends PlatformVideoController {
       player,
       configuration,
     );
+    controller.handle = handle;
+    // Android uses a SurfaceView platform view by default: mpv renders into
+    // an independent SurfaceView layer, so Flutter's raster thread no longer
+    // composites the video frames (required for smooth 4K output).
+    controller.mode.value = VideoOutputMode.surfaceView;
+
+    // Probe GL_EXT_YUV_target once per controller: it decides whether Dolby
+    // Vision Profile 5 can use the Y2Y zero-copy external sampler.
+    try {
+      controller._yuvTargetSupported =
+          await _channel.invokeMethod('Utils.SupportsYuvTarget') ?? false;
+    } catch (_) {
+      controller._yuvTargetSupported = false;
+    }
+    // Probe the GPU model to tier low-end devices into the SDR render path.
+    try {
+      final renderer =
+          await _channel.invokeMethod('Utils.GetGlRenderer') ?? '';
+      controller._lowEndGpu = _isLowEndGpu('$renderer');
+    } catch (_) {
+      controller._lowEndGpu = false;
+    }
+    debugPrint(
+      'media_kit: GL_EXT_YUV_target support: '
+      '${controller._yuvTargetSupported}',
+    );
+    debugPrint('media_kit: low-end GPU: ${controller._lowEndGpu}');
+
+    // Auto tier: load cached profile/benchmark or run it once, then pick
+    // per-content tiers (SDR / HDR / P8 / P5).
+    await controller._initAutoTier();
 
     // Register [_dispose] for execution upon [Player.dispose].
     player.platform?.release.add(controller._dispose);
@@ -359,16 +1099,52 @@ class AndroidVideoController extends PlatformVideoController {
       {
         // It is necessary to set vo=null here to avoid SIGSEGV, --wid must be assigned before vo=gpu-next is set.
         // `hwdec` is intentionally NOT set here; see `widListener()`.
+        // 把 Y2Y 能力检测结果写进 mpv 属性，这样会出现在导出的日志里（Set property 行）。
+        'user-data/y2y-support': controller._yuvTargetSupported ? '1' : '0',
+        'user-data/low-end-gpu': controller._lowEndGpu ? '1' : '0',
+        'user-data/tier': controller._currentTier,
+        'user-data/tier-score':
+            controller._tierState?.scores.total.toStringAsFixed(0) ?? '-',
         'vo': 'null',
         'vid': 'auto',
         'opengl-es': 'yes',
         'gpu-api': 'opengl',
+        // Keep frame pacing in libplacebo's hands. We do NOT override
+        // display-fps or force motion interpolation: the output size is capped
+        // to the panel's physical width (_capToDisplay), so the GPU has plenty
+        // of headroom and the default A/V sync stays smooth. Forcing a 120Hz
+        // cadence on 4K rendering either dropped frames or degraded into a
+        // slow-motion artifact.
         'force-window': 'yes',
         'gpu-context': 'android',
         'sub-use-margins': 'no',
         'sub-font-provider': 'none',
         'sub-scale-with-window': 'yes',
         'hwdec-codecs': 'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1,vc1',
+        // --- libplacebo 减负（逼近 mdk 的 4K 渲染效率） ---
+        // 关抖动：省 GPU，暗部可能轻微色带。
+        'dither': 'no',
+        // 轻量 tone mapping：Hable 比默认 BT.2390 简单得多。
+        'tone-mapping': 'hable',
+        // 不动态计算 HDR 峰值：省一趟分析 pass。
+        'hdr-compute-peak': 'no',
+        // 关闭去带（默认本来就关闭，这里显式声明避免被 profile 打开）。
+        'deband': 'no',
+        // 双线性缩放：远轻于默认的 ewa_lanczos。
+        'scale': 'bilinear',
+        'cscale': 'bilinear',
+        'dscale': 'bilinear',
+        'correct-downscaling': 'no',
+        'linear-downscaling': 'yes',
+        'sigmoid-upscaling': 'no',
+        // 低端 GPU：强制输出 SDR，libplacebo 只做 DV reshape + 简单 tone map
+        // 到 SDR，跳过昂贵的 HDR 处理，保证流畅且颜色正确。
+        if (controller._lowEndGpu) ...{
+          'target-trc': 'gamma2.2',
+          'target-prim': 'bt.709',
+          'target-peak': '100',
+          'tone-mapping-mode': 'rgb',
+        },
       },
     );
 
@@ -394,6 +1170,7 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
+    _tierMonitor?.cancel();
     super.dispose();
     wid.dispose();
     wid.removeListener(widListener);

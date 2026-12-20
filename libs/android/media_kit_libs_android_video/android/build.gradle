@@ -58,15 +58,15 @@ task downloadDependencies(type: Exec) {
         }
         outputDir.mkdirs()
 
-        def releaseTag = "v0.2.0-android.1"
+        def releaseTag = "v0.4.2-android.dovi"
         def releaseBase = "https://github.com/guihuayufeiguohai/libmpv-android-video-build-upgrade/releases/download/${releaseTag}"
 
         // Download all *.jar dependencies & verify their MD5 checksums.
         def filesToDownload = [
-            ["url": "${releaseBase}/default-arm64-v8a.jar", "md5": "b573829ed1ee4e780826ade7dcd7e55e", "destination": file("$buildDir/${releaseTag}/default-arm64-v8a.jar")],
-            ["url": "${releaseBase}/default-armeabi-v7a.jar", "md5": "293e20e7f35fcbe5c7e32e4801306a20", "destination": file("$buildDir/${releaseTag}/default-armeabi-v7a.jar")],
-            ["url": "${releaseBase}/default-x86_64.jar", "md5": "220ccf4fa5a549cb270133e071b78819", "destination": file("$buildDir/${releaseTag}/default-x86_64.jar")],
-            ["url": "${releaseBase}/default-x86.jar", "md5": "717c47c6d517543963b5d0374d2a43ff", "destination": file("$buildDir/${releaseTag}/default-x86.jar")]
+            ["url": "${releaseBase}/default-arm64-v8a.jar", "md5": "74db204ac7a44807106147ec6776a0b0", "destination": file("$buildDir/${releaseTag}/default-arm64-v8a.jar")],
+            ["url": "${releaseBase}/default-armeabi-v7a.jar", "md5": "27f84c20be3b6ae7ec65ca907a1a0da7", "destination": file("$buildDir/${releaseTag}/default-armeabi-v7a.jar")],
+            ["url": "${releaseBase}/default-x86_64.jar", "md5": "216dc211fe4f12cd75aebf4eb4ff38ae", "destination": file("$buildDir/${releaseTag}/default-x86_64.jar")],
+            ["url": "${releaseBase}/default-x86.jar", "md5": "33aef759cb0eb0da0efa36bd261c5522", "destination": file("$buildDir/${releaseTag}/default-x86.jar")]
         ]
 
         filesToDownload.each { fileInfo ->

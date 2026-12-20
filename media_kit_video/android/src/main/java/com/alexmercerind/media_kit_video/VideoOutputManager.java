@@ -54,4 +54,13 @@ public class VideoOutputManager {
             }
         }
     }
+
+    public void setSurface(long handle, long token, android.view.Surface surface, int width, int height) {
+        synchronized (lock) {
+            Log.i(TAG, String.format(Locale.ENGLISH, "com.alexmercerind.media_kit_video.VideoOutputManager.setSurface: %d token=%d %s %dx%d", handle, token, surface, width, height));
+            if (videoOutputs.containsKey(handle)) {
+                Objects.requireNonNull(videoOutputs.get(handle)).setSurface(token, surface, width, height);
+            }
+        }
+    }
 }

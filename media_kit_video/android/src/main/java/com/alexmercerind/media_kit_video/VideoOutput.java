@@ -13,7 +13,9 @@ import android.util.Log;
 
 import java.lang.reflect.Method;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 import io.flutter.view.TextureRegistry;
@@ -49,6 +51,29 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
 
     private final Object lock = new Object();
 
+    /**
+     * One live SurfaceView surface per PlatformView instance (token).
+     * <p>
+     * Fullscreen playback in media_kit pushes a new route with a second Video
+     * widget for the same controller/handle, so the main page and the
+     * fullscreen page can both own a SurfaceView at the same time. Before this
+     * registry a single shared `wid` was overwritten / nulled by whichever
+     * SurfaceView was destroyed last, leaving mpv with wid=0 and vo=null
+     * (no video) after entering/exiting fullscreen or returning from home.
+     */
+    private static final class SurfaceEntry {
+        long token;
+        android.view.Surface surface;
+        long wid;
+        int width;
+        int height;
+    }
+
+    private final LinkedHashMap<Long, SurfaceEntry> surfaceEntries = new LinkedHashMap<>();
+    private long currentSurfaceToken = 0;
+    private int surfaceViewWidth = 0;
+    private int surfaceViewHeight = 0;
+
     VideoOutput(TextureRegistry textureRegistryReference, TextureUpdateCallback textureUpdateCallback) {
         this.textureUpdateCallback = textureUpdateCallback;
 
@@ -68,7 +93,20 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
             } catch (Throwable e) {
                 Log.e(TAG, "dispose", e);
             }
-            onSurfaceCleanup();
+            if (!surfaceEntries.isEmpty()) {
+                for (SurfaceEntry entry : surfaceEntries.values()) {
+                    final long widReference = entry.wid;
+                    if (widReference != 0) {
+                        handler.postDelayed(() -> deleteGlobalObjectRef(widReference), 5000);
+                    }
+                }
+                surfaceEntries.clear();
+                currentSurfaceToken = 0;
+                wid = 0;
+                id = -1;
+            } else {
+                onSurfaceCleanup();
+            }
         }
     }
 
@@ -94,6 +132,10 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     public void onSurfaceAvailable() {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceAvailable");
+            if (!surfaceEntries.isEmpty()) {
+                // The SurfaceView owns the output; ignore the Flutter texture.
+                return;
+            }
             id = surfaceProducer.id();
             wid = newGlobalObjectRef(surfaceProducer.getSurface());
             textureUpdateCallback.onTextureUpdate(id, wid, surfaceProducer.getWidth(), surfaceProducer.getHeight());
@@ -104,11 +146,91 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     public void onSurfaceCleanup() {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceCleanup");
+            if (!surfaceEntries.isEmpty()) {
+                // SurfaceView mode: the texture producer is unused.
+                return;
+            }
             textureUpdateCallback.onTextureUpdate(id, 0, surfaceProducer.getWidth(), surfaceProducer.getHeight());
             if (wid != 0) {
                 final long widReference = wid;
                 handler.postDelayed(() -> deleteGlobalObjectRef(widReference), 5000);
             }
+        }
+    }
+
+    private SurfaceEntry currentEntry() {
+        SurfaceEntry entry = surfaceEntries.get(currentSurfaceToken);
+        if (entry != null) {
+            return entry;
+        }
+        SurfaceEntry last = null;
+        for (Map.Entry<Long, SurfaceEntry> e : surfaceEntries.entrySet()) {
+            last = e.getValue();
+        }
+        return last;
+    }
+
+    /**
+     * Registers or removes the surface of one SurfaceView (token).
+     * <p>
+     * null surface only removes that token's entry; if it was not the current
+     * one the active surface keeps rendering. When the current view goes away
+     * we fall back to another live SurfaceView (the page revealed by exiting
+     * fullscreen) instead of clearing wid, and only report wid=0 when no
+     * SurfaceView remains.
+     */
+    public void setSurface(long token, android.view.Surface surface, int width, int height) {
+        synchronized (lock) {
+            Log.i(TAG, String.format(Locale.ENGLISH, "setSurface: token=%d %s %dx%d", token, surface, width, height));
+            if (surface == null) {
+                SurfaceEntry removed = surfaceEntries.remove(token);
+                if (removed != null && removed.wid != 0) {
+                    final long widReference = removed.wid;
+                    handler.postDelayed(() -> deleteGlobalObjectRef(widReference), 5000);
+                }
+                if (token != currentSurfaceToken && currentSurfaceToken != 0) {
+                    // A non-current SurfaceView went away; keep the active one.
+                    return;
+                }
+                final SurfaceEntry fallback = currentEntry();
+                if (fallback != null) {
+                    currentSurfaceToken = fallback.token;
+                    surfaceViewWidth = fallback.width;
+                    surfaceViewHeight = fallback.height;
+                    wid = fallback.wid;
+                    id = -1;
+                    textureUpdateCallback.onTextureUpdate(id, wid, fallback.width, fallback.height);
+                    return;
+                }
+                currentSurfaceToken = 0;
+                wid = 0;
+                id = -1;
+                textureUpdateCallback.onTextureUpdate(id, 0, surfaceViewWidth, surfaceViewHeight);
+                return;
+            }
+            SurfaceEntry entry = surfaceEntries.get(token);
+            if (entry == null) {
+                entry = new SurfaceEntry();
+                entry.token = token;
+                entry.surface = surface;
+                entry.wid = newGlobalObjectRef(surface);
+                surfaceEntries.put(token, entry);
+            } else if (!surface.equals(entry.surface)) {
+                final long oldWid = entry.wid;
+                if (oldWid != 0) {
+                    handler.postDelayed(() -> deleteGlobalObjectRef(oldWid), 5000);
+                }
+                entry.surface = surface;
+                entry.wid = newGlobalObjectRef(surface);
+            }
+            entry.width = width;
+            entry.height = height;
+            currentSurfaceToken = token;
+            surfaceViewWidth = width;
+            surfaceViewHeight = height;
+            wid = entry.wid;
+            id = -1;
+            textureUpdateCallback.onTextureUpdate(id, wid, width, height);
         }
     }
 

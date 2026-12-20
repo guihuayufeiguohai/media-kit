@@ -24,16 +24,39 @@ enum VideoOutputMode {
   /// where the layer sink is not wired yet all fall back to [texture]. The mode
   /// actually in use is reported through [PlatformVideoController.mode].
   metalLayer,
+
+  /// PlatformView + Android `SurfaceView` (hybrid composition).
+  ///
+  /// mpv renders straight into the SurfaceView's own Surface, so the frames
+  /// are composited by SurfaceFlinger instead of going through Flutter's
+  /// raster thread as an external texture. This removes the 4K external
+  /// texture composition cost and lets 4K output stay smooth.
+  surfaceView,
 }
 
 /// Wire format for [VideoOutputMode] over the method channel.
 extension VideoOutputModeWire on VideoOutputMode {
-  String get wire =>
-      this == VideoOutputMode.metalLayer ? 'metalLayer' : 'texture';
+  String get wire {
+    switch (this) {
+      case VideoOutputMode.metalLayer:
+        return 'metalLayer';
+      case VideoOutputMode.surfaceView:
+        return 'surfaceView';
+      case VideoOutputMode.texture:
+        return 'texture';
+    }
+  }
 
-  static VideoOutputMode parse(String? value) => value == 'metalLayer'
-      ? VideoOutputMode.metalLayer
-      : VideoOutputMode.texture;
+  static VideoOutputMode parse(String? value) {
+    switch (value) {
+      case 'metalLayer':
+        return VideoOutputMode.metalLayer;
+      case 'surfaceView':
+        return VideoOutputMode.surfaceView;
+      default:
+        return VideoOutputMode.texture;
+    }
+  }
 }
 
 /// {@template platform_video_controller}
