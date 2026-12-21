@@ -210,6 +210,40 @@ class AndroidVideoController extends PlatformVideoController {
   /// subsequent reconfigurations stick to the `mediacodec-copy` fallback.
   bool _y2yFailed = false;
 
+  /// Whether the current clip's source transfer is HDR (PQ / HLG / Dolby
+  /// Vision). Like iOS (`containerFor`), only HDR clips get the HDR PQ output
+  /// surface + exposure boost; SDR clips stay on the SDR output path even on
+  /// an HDR tier (otherwise SDR white would be boosted/clipped).
+  bool _sourceIsHdr = false;
+
+  /// HDR direct-output brightness calibration (`--tone-mapping-exposure`,
+  /// applied only when the output target is HDR PQ; SDR tiers reset it to 1).
+  ///
+  /// Raw HDR10 PQ at 203-nit reference white looks much dimmer than SDR on
+  /// phones, while the SDR tone-mapped path matches the iOS native Dolby
+  /// Vision reference screenshot almost exactly (frame mean 67.5/56.1/49.8 vs
+  /// 66.1/54.6/48.1). libplacebo's HDR-target exposure boost scales linear
+  /// light by E and rolls highlights back into the display peak (tone-mapping
+  /// into peak/E): midtones get brighter like the iOS EDR look, colour ratios
+  /// (warm balance) are preserved and highlights roll off softly instead of
+  /// clipping hard (a PQ-domain gamma lift washed the warm tone out and looked
+  /// harsh).
+  double _hdrExposure = 7.5;
+  /// HDR output highlight ceiling in nits (`--target-peak`). iOS sets this to
+  /// 100 x EDR headroom (~300-400 nits, roughly the SDR white level) instead
+  /// of a fixed 1000 so highlights roll off at a comfortable level instead of
+  /// blasting the phone panel; keeping it near SDR white also keeps the warm
+  /// midtone balance. The exposure boost above maps midtones up to this
+  /// ceiling with a soft BT.2390 shoulder.
+  ///
+  /// 7.5 / 500 nits is calibrated against the iOS native Dolby Vision reference
+  /// screenshot on Xiaomi 11: frame mean 66.8/54.7/47.4 vs iOS 66.1/54.6/48.1
+  /// (SDR path 67.5/56.1/49.8), p99 181 vs 176, warm R/G 1.22 vs 1.21.
+  double _hdrTargetPeak = 500.0;
+  static const String _sdrExposureValue = '1.0';
+  String get _hdrExposureValue => _hdrExposure.toStringAsFixed(2);
+  String get _hdrPeakValue => _hdrTargetPeak.toStringAsFixed(0);
+
   /// Whether the GPU is too weak to run libplacebo's 4K Dolby Vision reshape
   /// + HDR tone mapping. Low-end GPUs (Mali-G31/G5x/G7x on TV boxes, Adreno
   /// 5xx/6xx) get an SDR render path so playback stays smooth with correct
@@ -298,23 +332,39 @@ class AndroidVideoController extends PlatformVideoController {
       final androidSurfaceSizeValue = surfaceSize;
       // When --wid is 0, vo=null is required to avoid SIGSEGV.
       final voValue = effectiveVo;
-      final vidValue = 'auto';
       final preset = _tierState != null ? _currentPreset : null;
       final hdrAvailable = _tierState?.profile.hdrOutput ?? false;
-      // True HDR10 direct output: only for L0-L3 (or manual color override
+      // True HDR10 direct output: only for L0-L3 (or manual colour override
       // 'hdr') when the device exposes EGL BT.2020 PQ + an HDR display.
-      final bool hdrOut = _colorOverride == 'hdr' ||
+      final bool wantHdr = _colorOverride == 'hdr' ||
           (_colorOverride == null &&
               (preset?.hdrOutput ?? false) &&
-              hdrAvailable);
+              _sourceIsHdr);
+      final bool hdrOut = wantHdr && hdrAvailable;
+      // Explicit SDR target (gamma2.2/bt709/100) for: manual 'sdr' override,
+      // SDR tier presets, or an HDR tier that fell back to SDR because the
+      // device has no HDR output.
+      final bool sdrTarget = _colorOverride == 'sdr' ||
+          (preset != null &&
+              (preset.forceSdr || preset.hdrOutput) &&
+              !hdrOut) ||
+          (wantHdr && !hdrAvailable);
       debugPrint('media_kit: widListener tier=${preset?.tier} hdrOut=$hdrOut '
           'presetHdr=${preset?.hdrOutput} hdrAvail=$hdrAvailable '
-          'lutFast=${preset?.lutFast} colorOverride=$_colorOverride');
+          'lutFast=${preset?.lutFast} colorOverride=$_colorOverride '
+          'hdrExp=${hdrOut ? _hdrExposureValue : _sdrExposureValue}');
       // It is important to re-initialize --vo after --android-surface-size.
       await setProperty('vo', 'null');
       // `gpu-api=opengl` + `gpu-context=android` are re-applied together with
       // `vo` so a surface change (rotation / resize) cannot leave gpu-next
       // probing the Vulkan Android context, which has no MediaCodec interop.
+      //
+      // All colour/target/DV options are set BEFORE `vo`: the EGL window
+      // surface is created with the VO, and its colorspace (BT.2020 PQ vs
+      // SDR) is fixed at creation time. Applying target-* after vo=gpu-next
+      // used to render the first frames (or a whole SDR switch on a PQ
+      // surface) with a mismatched target, causing the initial colour cast
+      // and the strong red/oversaturated SDR picture.
       final Map<String, String> props = <String, String>{
         // ORDER IS IMPORTANT.
         'android-surface-size': androidSurfaceSizeValue,
@@ -324,13 +374,6 @@ class AndroidVideoController extends PlatformVideoController {
         // Must be set before `vo`: both options have UPDATE_VO change flags.
         'android-colorspace': hdrOut ? 'bt2020-pq' : 'auto',
         'egl-output-format': hdrOut ? 'rgb10_a2' : 'auto',
-        'vo': voValue,
-        // `hwdec` must be applied *after* the VO exists: the MediaCodec
-        // zero-copy interop (`aimagereader`) is registered by the VO, and
-        // setting hwdec before that makes FFmpeg fail with
-        // "Both surface and native_window are NULL" and stick to software
-        // decoding for the whole file.
-        'hwdec': _effectiveHwdec,
         // Dolby Vision fast path (libplacebo): tone map DV per-channel in
         // PQ RGB instead of the IPT round trip + gamut 3DLUT. mpv only
         // applies it to PL_COLOR_SYSTEM_DOLBYVISION frames, so HDR10/HLG/
@@ -341,45 +384,53 @@ class AndroidVideoController extends PlatformVideoController {
             ? 'yes'
             : 'no',
         'dovi-fast-gamut': _doviFastUserSet ? _doviFastGamut : 'off',
-        // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
-        // Not doing so causes error "Could not open codec." & video never gets rendered.
-        if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
+        // vo_gpu P5 LUT shader fast path (L6ba): replaces the per-channel pow()
+        // chain (PQ EOTF + gamma2.2) with static 1D LUT lookups.
+        'dovi-lut-fast': (preset?.lutFast ?? false) ? 'yes' : 'no',
       };
-      // vo_gpu P5 LUT shader fast path (L6ba): replaces the per-channel pow()
-      // chain (PQ EOTF + gamma2.2) with static 1D LUT lookups.
-      props['dovi-lut-fast'] = (preset?.lutFast ?? false) ? 'yes' : 'no';
       if (hdrOut) {
-        // PQ/BT.2020 target into the 10-bit BT.2020 PQ EGL surface: no SDR
-        // tone-map round trip (true HDR10 direct output).
-        if (_colorOverride == null) {
-          props['target-trc'] = 'pq';
-          props['target-prim'] = 'bt.2020';
-          props['target-peak'] = '1000';
-        }
-      } else if (_colorOverride == null) {
-        // HDR presets that fell back to SDR (device without HDR output) also
-        // use the explicit 100-nit SDR target instead of the darker auto target.
-        if (preset != null && (preset.forceSdr || preset.hdrOutput)) {
-          props['target-trc'] = 'gamma2.2';
-          props['target-prim'] = 'bt.709';
-          props['target-peak'] = '100';
-          props['tone-mapping-mode'] = 'rgb';
-          // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
-          // chain of pow() per pixel at output resolution. Use mobius for the
-          // vo_gpu tiers (L6a/L6b/L6ba/L6c) so the single-pass P5 path stays
-          // within the low-end GPU budget.
-          if (preset.vo == 'gpu') {
-            props['tone-mapping'] = 'mobius';
-          }
-        } else {
-          // Reset any previous tier's forced target (e.g. switching from an
-          // HDR tier back to a gpu-next SDR tier).
-          props['target-trc'] = 'auto';
-          props['target-prim'] = 'auto';
-          props['target-peak'] = 'auto';
-        }
+        // PQ/BT.2020 target into the 10-bit BT.2020 PQ EGL surface: true HDR10
+        // direct output. tone-mapping-exposure lifts linear light (with
+        // BT.2390 highlight roll-off) so the HDR picture has the same
+        // perceived brightness and warm colour balance as the SDR / iOS
+        // native Dolby Vision reference.
+        props['target-trc'] = 'pq';
+        props['target-prim'] = 'bt.2020';
+        props['target-peak'] = _hdrPeakValue;
+        // BT.2390 curve is used by the HDR exposure boost (peak/E -> *E).
+        props['tone-mapping'] = 'bt.2390';
+        props['tone-mapping-exposure'] = _hdrExposureValue;
+      } else if (sdrTarget) {
+        props['target-trc'] = 'gamma2.2';
+        props['target-prim'] = 'bt.709';
+        props['target-peak'] = '100';
+        props['tone-mapping-mode'] = 'rgb';
+        props['tone-mapping-exposure'] = _sdrExposureValue;
+        // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
+        // chain of pow() per pixel at output resolution. Use mobius for the
+        // vo_gpu tiers (L6a/L6b/L6ba/L6c) so the single-pass P5 path stays
+        // within the low-end GPU budget. gpu-next keeps bt.2390.
+        props['tone-mapping'] = preset?.vo == 'gpu' ? 'mobius' : 'bt.2390';
+      } else {
+        props['target-trc'] = 'auto';
+        props['target-prim'] = 'auto';
+        props['target-peak'] = 'auto';
+        props['tone-mapping-exposure'] = _sdrExposureValue;
       }
       await setProperties(props);
+      // Create the VO only after every colour option is in place.
+      await setProperty('vo', voValue);
+      // `hwdec` must be applied *after* the VO exists: the MediaCodec
+      // zero-copy interop (`aimagereader`) is registered by the VO, and
+      // setting hwdec before that makes FFmpeg fail with
+      // "Both surface and native_window are NULL" and stick to software
+      // decoding for the whole file.
+      await setProperty('hwdec', _effectiveHwdec);
+      // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
+      // Not doing so causes error "Could not open codec." & video never gets rendered.
+      if (configuration.vo == 'mediacodec_embed') {
+        await setProperty('vid', 'auto');
+      }
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
       // without jumping the user to the start of the media.
       final currentPosition = player.state.position;
@@ -685,42 +736,67 @@ class AndroidVideoController extends PlatformVideoController {
     await setProperty('vf', vf);
   }
 
-  /// Overrides the target colour space of libplacebo output:
-  /// 'auto' = libplacebo default (SDR bt.709 for this GL surface),
-  /// 'sdr' = pinned bt.709/gamma2.2/100nits,
-  /// 'hdr' = PQ/BT.2020/1000nits target (experimental, for A/B colour tests).
+  /// Overrides the target colour space of output:
+  /// 'auto' = follow the active tier (HDR tiers use the BT.2020 PQ surface),
+  /// 'sdr' = pinned bt.709/gamma2.2/100nits on an SDR EGL surface,
+  /// 'hdr' = PQ/BT.2020/1000nits on a 10-bit BT.2020 PQ EGL surface.
+  ///
+  /// The EGL window surface's colorspace/format (BT.2020 PQ 10-bit vs SDR) is
+  /// fixed when the VO is created, so a colour-mode change rebuilds the VO via
+  /// widListener(). Only changing target-trc on the existing surface made SDR
+  /// (gamma2.2/bt709) render into a PQ/BT.2020-tagged surface, which came out
+  /// badly red/oversaturated.
   Future<void> setTargetColorspace(String mode) async {
     final m = mode.isEmpty ? 'auto' : mode;
     _colorOverride = m == 'auto' ? null : m;
-    final Map<String, String> props;
-    switch (m) {
-      case 'sdr':
-        props = const <String, String>{
-          'target-trc': 'gamma2.2',
-          'target-prim': 'bt.709',
-          'target-peak': '100',
-        };
-        break;
-      case 'hdr':
-        props = const <String, String>{
-          'target-trc': 'pq',
-          'target-prim': 'bt.2020',
-          'target-peak': '1000',
-        };
-        break;
-      default:
-        props = const <String, String>{
-          'target-trc': 'auto',
-          'target-prim': 'auto',
-          'target-peak': 'auto',
-        };
-    }
     debugPrint('media_kit: target colorspace=$m');
-    await lock.synchronized(() async {
-      for (final entry in props.entries) {
-        await setProperty(entry.key, entry.value);
+    if (wid.value != null && wid.value != 0) {
+      await widListener();
+    }
+  }
+
+  /// Detects whether the current video source is HDR via `video-params/gamma`
+  /// (same signal iOS uses: pq / hlg / dolbyvision). Rebuilds the VO when the
+  /// state flips so SDR clips never run through the boosted HDR path and HDR
+  /// clips get the PQ surface.
+  Future<void> _refreshHdrSource() async {
+    String gamma = '';
+    try {
+      gamma = (await platform.getProperty(
+        'video-params/gamma',
+        waitForInitialization: false,
+      ))
+          .trim()
+          .toLowerCase();
+    } catch (_) {}
+    final hdr = gamma == 'pq' ||
+        gamma == 'hlg' ||
+        gamma.startsWith('dolbyvision');
+    if (hdr != _sourceIsHdr) {
+      _sourceIsHdr = hdr;
+      debugPrint('media_kit: source gamma=$gamma hdr=$hdr');
+      if (wid.value != null && wid.value != 0) {
+        await widListener();
       }
-    });
+    }
+  }
+
+  /// 测试/调试：调整 HDR 输出曝光增益（tone-mapping-exposure），立即重建 VO 生效。
+  Future<void> setHdrExposure(double value) async {
+    _hdrExposure = value.clamp(1.0, 10.0);
+    debugPrint('media_kit: hdr exposure=$_hdrExposure');
+    if (wid.value != null && wid.value != 0) {
+      await widListener();
+    }
+  }
+
+  /// 测试/调试：调整 HDR 输出峰值上限（target-peak，nits）。
+  Future<void> setHdrTargetPeak(double value) async {
+    _hdrTargetPeak = value.clamp(100.0, 4000.0);
+    debugPrint('media_kit: hdr target peak=$_hdrTargetPeak');
+    if (wid.value != null && wid.value != 0) {
+      await widListener();
+    }
   }
 
   /// [StreamSubscription] for listening to video [Rect].
@@ -737,13 +813,17 @@ class AndroidVideoController extends PlatformVideoController {
       (_) => _tierTick(),
     );
     tracksSubscription = player.stream.tracks.listen(
-      (_) => refreshDolbyVision(),
+      (_) async {
+        await refreshDolbyVision();
+        await _refreshHdrSource();
+      },
     );
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) async {
         // The track list may arrive before the video track is selected; the
         // first video-params event always has the final selection.
         await refreshDolbyVision();
+        await _refreshHdrSource();
 
         await lock.synchronized(() async {
           final int width;

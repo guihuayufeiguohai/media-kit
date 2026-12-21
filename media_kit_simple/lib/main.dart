@@ -1148,20 +1148,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _start() async {
-    // No surface-wait, no video-sync/interpolation presets: the library now
-    // gates video decoding on `--wid` (AndroidVideoController sets `vid=no`
-    // until the surface + final VO are ready), so opening immediately is both
-    // correct and free of the mid-stream VO rebuild that used to flood HEVC
-    // reference-frame errors.
     log.write('player open path=${widget.path}');
     await _applyPerfTweaks();
-    // Wait for the Android SurfaceView (wid) to exist before opening the
-    // media: otherwise mpv starts with vo=null and software-decodes 4K DV at
-    // 100% CPU, which starves the UI/SurfaceView creation on slow TVs and
-    // delays hwdec by 10+ seconds.
+    // Wait for the controller (tier cache/benchmark ready) and the Android
+    // SurfaceView (wid) BEFORE opening. The tier is chosen and its VO/colour
+    // pipeline applied first, so playback never starts with the previous tier
+    // (wrong colour cast) and then switches mid-playback.
+    dynamic plat;
     try {
-      final plat = await controller.platform.future
-          .timeout(const Duration(seconds: 2));
+      plat = await controller.platform.future
+          .timeout(const Duration(seconds: 12));
+      // Wait briefly for the Android SurfaceView (wid) to exist before opening
+      // the media (same 2s budget as before). On phones the surface is ready
+      // almost immediately, so the tier chosen above is applied before the
+      // first frame; on slow TVs the SurfaceView creation is kicked off by the
+      // media open itself, so do not block it for too long.
       final deadline = DateTime.now().add(const Duration(seconds: 2));
       bool ready() {
         final r = plat.rect.value;
@@ -1171,24 +1172,24 @@ class _PlayerScreenState extends State<PlayerScreen> {
         await Future.delayed(const Duration(milliseconds: 30));
       }
       log.write('surface wait done rect=${plat.rect.value}');
-    } catch (_) {}
-    await player.open(Media(widget.path));
-    // 测试用标记（仅调试）：dvfast/dvfast_off 控制 DV 快速路径，
-    // outmode_<mode> 控制输出规格，hide_debug 隐藏调试框，
-    // capture_mode 隐藏进度条/控制层，seek_ms 暂停并精确定位到指定毫秒。
+    } catch (_) {
+      plat = null;
+    }
+
+    // 测试用标记（仅调试）：在 player.open 之前处理，确保档位/颜色/输出规格
+    // 起播前就位：tier_<id> 强制档位、tier_auto 自动、rerun_bench 重跑分、
+    // dvfast*/outmode_*/color_*/hdr_gamma_* 等。seek_ms 在打开后再定位。
+    int? seekMs;
     try {
       final dir = await getExternalStorageDirectory();
       if (dir != null) {
         final hideDebug = File('${dir.path}/hide_debug').existsSync();
         final capture = File('${dir.path}/capture_mode').existsSync();
-        if (hideDebug || capture) {
-          _showDebug = false;
-        }
+        if (hideDebug || capture) _showDebug = false;
         if (capture) {
           _captureMode = true;
           _controlsVisible = false;
         }
-        int? seekMs;
         try {
           final sf = File('${dir.path}/seek_ms');
           if (sf.existsSync()) {
@@ -1222,56 +1223,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 : File('${dir.path}/color_auto').existsSync()
                     ? 'auto'
                     : null;
-        if (dvMode != null ||
-            outmode != null ||
-            colorMode != null ||
-            capture ||
-            hideDebug) {
-          await Future.delayed(const Duration(seconds: 1));
-          final platform = await controller.platform.future;
-          if (colorMode != null) {
-            await (platform as dynamic).setTargetColorspace(colorMode);
-            _colorChoice = colorMode;
-            log.write('target-colorspace=$colorMode (marker)');
-          }
-          if (File('${dir.path}/dovi_gate').existsSync()) {
-            await (platform as dynamic).setProperty('hdr-film-strength', '0.5');
-            log.write('gate-test hdr-film-strength=0.5');
-          }
-          if (dvMode != null) {
-            await (platform as dynamic).setDoviFastMode(dvMode);
-            _doviFastPathChoice = dvMode;
-            log.write('dovi-fast-path=$dvMode (marker)');
-          }
-          if (outmode != null) {
-            await (platform as dynamic).setOutputSizeMode(outmode);
-            _outputMode = outmode;
-            log.write('output-mode=$outmode (marker)');
-          }
-          if (mounted) setState(() {});
-        }
-        if (seekMs != null) {
-          // 等首帧和上面的属性切换生效后再定位，保证四种方案停在同一帧。
-          await Future.delayed(const Duration(milliseconds: 1500));
-          try {
-            await player.pause();
-            await player.seek(Duration(milliseconds: seekMs));
-            await Future.delayed(const Duration(milliseconds: 1500));
-            log.write(
-              'capture seek target=$seekMs actual=${player.state.position.inMilliseconds}',
-            );
-          } catch (e) {
-            log.write('capture seek failed: $e');
-          }
-        }
-      }
-    } catch (e) {
-      log.write('debug markers failed: $e');
-    }
-    // 自动档位测试标记：tier_<id> 强制档位、tier_auto 恢复自动、rerun_bench 重跑跑分。
-    try {
-      final dir = await getExternalStorageDirectory();
-      if (dir != null) {
         String? tierMarker;
         for (final t in const [
           'auto',
@@ -1299,24 +1250,86 @@ class _PlayerScreenState extends State<PlayerScreen> {
           }
         }
         final rerun = File('${dir.path}/rerun_bench').existsSync();
-        if (tierMarker != null || rerun) {
-          final platform = await controller.platform.future;
+        final doviGate = File('${dir.path}/dovi_gate').existsSync();
+        if (plat != null) {
+          // Tier first, then colour/output overrides: each triggers a VO
+          // rebuild, so the last applied state is what playback starts with.
           if (rerun) {
-            await (platform as dynamic).rerunBenchmark();
+            await plat.rerunBenchmark();
             log.write('tier benchmark rerun (marker)');
           }
           if (tierMarker != null) {
-            await (platform as dynamic).setTierOverride(tierMarker);
+            await plat.setTierOverride(tierMarker);
             _tierOverrideChoice = tierMarker;
             log.write('tier-override=$tierMarker (marker)');
           }
-          if (mounted) setState(() {});
+          if (colorMode != null) {
+            await plat.setTargetColorspace(colorMode);
+            _colorChoice = colorMode;
+            log.write('target-colorspace=$colorMode (marker)');
+          }
+          if (doviGate) {
+            await plat.setProperty('hdr-film-strength', '0.5');
+            log.write('gate-test hdr-film-strength=0.5');
+          }
+          if (dvMode != null) {
+            await plat.setDoviFastMode(dvMode);
+            _doviFastPathChoice = dvMode;
+            log.write('dovi-fast-path=$dvMode (marker)');
+          }
+          if (outmode != null) {
+            await plat.setOutputSizeMode(outmode);
+            _outputMode = outmode;
+            log.write('output-mode=$outmode (marker)');
+          }
+          for (final e in const ['2.0', '2.5', '3.0', '3.5', '4.0', '4.5', '5.0', '6.0', '6.5', '7.0', '7.5', '8.0']) {
+            if (File('${dir.path}/hdr_exp_$e').existsSync()) {
+              await plat.setHdrExposure(double.parse(e));
+              log.write('hdr-exposure=$e (marker)');
+            }
+          }
+          for (final pk in const ['300', '400', '500', '600', '800', '1000']) {
+            if (File('${dir.path}/hdr_peak_$pk').existsSync()) {
+              await plat.setHdrTargetPeak(double.parse(pk));
+              log.write('hdr-peak=$pk (marker)');
+            }
+          }
         }
+        if (mounted) setState(() {});
       }
     } catch (e) {
-      log.write('tier markers failed: $e');
+      log.write('debug markers failed: $e');
     }
-    _refreshTierInfo();
+    if (mounted) _refreshTierInfo();
+    await player.open(Media(widget.path));
+    if (seekMs != null) {
+      // 等文件加载/首帧就绪后再暂停定位（否则 seek 可能被忽略，停在黑帧），
+      // 并校验实际位置，必要时重试。
+      try {
+        final deadline = DateTime.now().add(const Duration(seconds: 6));
+        while (DateTime.now().isBefore(deadline)) {
+          if (player.state.duration > Duration.zero &&
+              player.state.position > Duration.zero) {
+            break;
+          }
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
+        await Future.delayed(const Duration(milliseconds: 300));
+        await player.pause();
+        for (var attempt = 0; attempt < 4; attempt++) {
+          await player.seek(Duration(milliseconds: seekMs));
+          await Future.delayed(const Duration(milliseconds: 900));
+          final actual = player.state.position.inMilliseconds;
+          if ((actual - seekMs).abs() < 400) break;
+        }
+        await Future.delayed(const Duration(milliseconds: 700));
+        log.write(
+          'capture seek target=$seekMs actual=${player.state.position.inMilliseconds}',
+        );
+      } catch (e) {
+        log.write('capture seek failed: $e');
+      }
+    }
     timer = Timer.periodic(const Duration(seconds: 1), (_) => sample());
   }
 
