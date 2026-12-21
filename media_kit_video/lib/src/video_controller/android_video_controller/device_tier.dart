@@ -9,6 +9,10 @@ import 'dart:convert';
 
 /// Tier ids, highest (best) to lowest.
 const List<String> kTierLadder = <String>[
+  'L0',
+  'L1',
+  'L2',
+  'L3',
   'L4a',
   'L4b',
   'L4c',
@@ -19,6 +23,7 @@ const List<String> kTierLadder = <String>[
   'L5e',
   'L6a',
   'L6b',
+  'L6ba',
   'L6c',
   'L7',
 ];
@@ -44,6 +49,8 @@ class TierProfile {
   final bool nv12;
   final bool dvDecoder;
   final bool lowEndGpu;
+  // EGL_EXT_gl_colorspace_bt2020_pq + HDR10/HLG display: L0-L3 HDR direct output.
+  final bool hdrOutput;
 
   const TierProfile({
     this.renderer = '',
@@ -64,6 +71,7 @@ class TierProfile {
     this.nv12 = false,
     this.dvDecoder = false,
     this.lowEndGpu = false,
+    this.hdrOutput = false,
   });
 
   factory TierProfile.fromJson(Map<String, dynamic> j) {
@@ -88,6 +96,7 @@ class TierProfile {
       nv12: b('nv12'),
       dvDecoder: b('dvDecoder'),
       lowEndGpu: b('lowEndGpu'),
+      hdrOutput: b('hdrOutput'),
     );
   }
 
@@ -110,10 +119,12 @@ class TierProfile {
         'nv12': nv12,
         'dvDecoder': dvDecoder,
         'lowEndGpu': lowEndGpu,
+        'hdrOutput': hdrOutput,
       };
 
   String get cacheKey =>
-      '$renderer|$sdkInt|$appVersionCode|low=${lowEndGpu ? 1 : 0}|tl=5';
+      '$renderer|$sdkInt|$appVersionCode|low=${lowEndGpu ? 1 : 0}'
+      '|hdr=${hdrOutput ? 1 : 0}|tl=6';
 }
 
 class TierBench {
@@ -218,6 +229,10 @@ class TierPreset {
   final bool fastPath; // gpu-next DV fast path on
   final bool forceSdr;
   final bool p5Copy; // true = force mediacodec-copy for P5; false = Y2Y first, copy on failure
+  // True HDR10 direct output: BT.2020 PQ EGL surface (10-bit) + PQ/BT.2020 target.
+  final bool hdrOutput;
+  // vo_gpu P5 LUT shader fast path (PQ EOTF + gamma2.2 via 1D LUTs, no pow).
+  final bool lutFast;
 
   const TierPreset({
     required this.tier,
@@ -226,11 +241,57 @@ class TierPreset {
     required this.fastPath,
     required this.forceSdr,
     required this.p5Copy,
+    this.hdrOutput = false,
+    this.lutFast = false,
   });
 }
 
 TierPreset presetForTier(String tier) {
   switch (tier) {
+    case 'L0':
+      // 4K full gpu-next pipeline with true HDR direct output (PQ/BT.2020).
+      return const TierPreset(
+        tier: 'L0',
+        vo: 'gpu-next',
+        outputMode: '2160',
+        fastPath: false,
+        forceSdr: false,
+        p5Copy: false,
+        hdrOutput: true,
+      );
+    case 'L1':
+      // 4K fast path (basic/soft) with true HDR direct output.
+      return const TierPreset(
+        tier: 'L1',
+        vo: 'gpu-next',
+        outputMode: '2160',
+        fastPath: true,
+        forceSdr: false,
+        p5Copy: false,
+        hdrOutput: true,
+      );
+    case 'L2':
+      // 1440p full gpu-next pipeline with true HDR direct output.
+      return const TierPreset(
+        tier: 'L2',
+        vo: 'gpu-next',
+        outputMode: '1440',
+        fastPath: false,
+        forceSdr: false,
+        p5Copy: false,
+        hdrOutput: true,
+      );
+    case 'L3':
+      // 1440p fast path with true HDR direct output.
+      return const TierPreset(
+        tier: 'L3',
+        vo: 'gpu-next',
+        outputMode: '1440',
+        fastPath: true,
+        forceSdr: false,
+        p5Copy: false,
+        hdrOutput: true,
+      );
     case 'L4a':
     case 'L4b':
       return TierPreset(
@@ -238,7 +299,7 @@ TierPreset presetForTier(String tier) {
         vo: 'gpu-next',
         outputMode: '1440',
         fastPath: true,
-        forceSdr: false,
+        forceSdr: true,
         p5Copy: false,
       );
     case 'L4c':
@@ -247,7 +308,7 @@ TierPreset presetForTier(String tier) {
         vo: 'gpu-next',
         outputMode: '1080',
         fastPath: true,
-        forceSdr: false,
+        forceSdr: true,
         p5Copy: false,
       );
     case 'L5a':
@@ -257,7 +318,7 @@ TierPreset presetForTier(String tier) {
         vo: 'gpu-next',
         outputMode: '1080',
         fastPath: true,
-        forceSdr: false,
+        forceSdr: true,
         p5Copy: false,
       );
     case 'L5c':
@@ -266,7 +327,7 @@ TierPreset presetForTier(String tier) {
         vo: 'gpu-next',
         outputMode: '720',
         fastPath: true,
-        forceSdr: false,
+        forceSdr: true,
         p5Copy: false,
       );
     case 'L5d':
@@ -310,6 +371,19 @@ TierPreset presetForTier(String tier) {
         fastPath: false,
         forceSdr: true,
         p5Copy: false,
+      );
+    case 'L6ba':
+      // L6ba: 720p "extreme" vo_gpu tier: Y2Y zero-copy (8-bit path included),
+      // direct single-pass output, mobius, and LUT-based PQ EOTF / gamma
+      // (no per-channel pow) for P5.
+      return const TierPreset(
+        tier: 'L6ba',
+        vo: 'gpu',
+        outputMode: '720',
+        fastPath: false,
+        forceSdr: true,
+        p5Copy: false,
+        lutFast: true,
       );
     case 'L6c':
       return const TierPreset(
@@ -498,6 +572,21 @@ String chooseSdrTier(TierProfile p, TierBench b) {
   // use L6b (legacy vo_gpu + Y2Y zero-copy + direct single-pass output +
   // mobius tone map), which measured 24fps with 0 drops at 720p.
   if (p.lowEndGpu) return 'L5c';
+  // HDR direct output tiers (L0-L3): only when the device has an HDR10/HLG
+  // display and EGL BT.2020 PQ surface support (plus Y2Y for zero-copy).
+  if (p.hdrOutput && p.yuvTarget) {
+    final full2160 = b.full['2160'] ?? 0;
+    final fast2160 = b.fast['2160'] ?? 0;
+    final full1440 = b.full['1440'] ?? 0;
+    final fast1440 = b.fast['1440'] ?? 0;
+    final minSide = p.screenW < p.screenH ? p.screenW : p.screenH;
+    if (minSide >= 2160) {
+      if (full2160 >= 30) return 'L0';
+      if (fast2160 >= 30) return 'L1';
+    }
+    if (full1440 >= 60) return 'L2';
+    if (fast1440 >= 60) return 'L3';
+  }
   final f1440 = b.fast['1440'] ?? 0;
   final f1080 = b.fast['1080'] ?? 0;
   final f720 = b.fast['720'] ?? 0;
@@ -513,11 +602,11 @@ String chooseSdrTier(TierProfile p, TierBench b) {
 
 String chooseP5Tier(TierProfile p, TierBench b, String sdrTier) {
   if (!p.hevcMain10) return 'L7';
-  // Low-end TV GPUs: L6b (vo_gpu + Y2Y zero-copy, single-pass direct output,
-  // mobius tone map) measured 24fps / 0 drops at 720p on the Mali-G31 TV,
-  // beating gpu-next's 480p-only real-time limit. If L6b ever drops frames at
+  // Low-end TV GPUs: L6ba (vo_gpu + Y2Y zero-copy, 8-bit Y2Y path, single-pass
+  // direct output, mobius, LUT PQ/gamma shader) is the 720p extreme tier;
+  // measured 24fps / 0 drops on the Mali-G31 TV. If it ever drops frames at
   // runtime the downgrade monitor falls back to L5e (gpu-next 480p).
-  if (p.lowEndGpu) return 'L6b';
+  if (p.lowEndGpu) return 'L6ba';
   final copyFps = p.p010 ? b.p010UploadFps4k : b.nv12UploadFps4k;
   var t = sdrTier;
   // Without Y2Y, P5 must go through copy-back; if 4K copy cannot sustain
@@ -562,7 +651,7 @@ String nextLowerTier(String tier) {
   // L5e (gpu-next fast 480p) is the floor for auto downgrades. L6b
   // (vo_gpu + Y2Y 720p) drops straight to L5e when it cannot keep up, since
   // the tiers below it (L6c/L7) are not real-time on low-end Mali TVs.
-  if (tier == 'L5e' || tier == 'L6b') return 'L5e';
+  if (tier == 'L5e' || tier == 'L6b' || tier == 'L6ba') return 'L5e';
   final i = kTierLadder.indexOf(tier);
   if (i < 0) return 'L7';
   return i + 1 < kTierLadder.length ? kTierLadder[i + 1] : 'L7';

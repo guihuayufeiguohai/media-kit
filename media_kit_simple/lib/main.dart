@@ -705,6 +705,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       {
                         'auto': '自动',
                         for (final t in const [
+                          'L0',
+                          'L1',
+                          'L2',
+                          'L3',
                           'L4a',
                           'L4b',
                           'L4c',
@@ -715,6 +719,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           'L5e',
                           'L6a',
                           'L6b',
+                          'L6ba',
                           'L6c',
                           'L7',
                         ])
@@ -863,13 +868,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       final b = map['bench'] as Map<String, dynamic>? ?? const {};
       final fast = b['fast'] as Map<String, dynamic>? ?? const {};
+      final full = b['full'] as Map<String, dynamic>? ?? const {};
       final bw = b['bandwidth'] as Map<String, dynamic>? ?? const {};
       final preset = map['preset'] as Map<String, dynamic>? ?? const {};
       final info = 'tier=${map['tier']} override=${map['override']} '
-          'vo=${map['vo']} hwdec=${map['hwdec']} out=${preset['output']}\n'
+          'vo=${map['vo']} hwdec=${map['hwdec']} out=${preset['output']} '
+          'hdr=${preset['hdrOutput']} lut=${preset['lutFast']}\n'
           '${map['summary']}\n'
           'fast fps: 720=${fast['720']} 1080=${fast['1080']} 1440=${fast['1440']} 4k=${fast['2160']} '
-          'upload4k: nv12=${bw['nv12UploadFps4k']} p010=${bw['p010UploadFps4k']}';
+          'upload4k: nv12=${bw['nv12UploadFps4k']} p010=${bw['p010UploadFps4k']}\n'
+          'full fps: 720=${full['720']} 1080=${full['1080']} 1440=${full['1440']} 4k=${full['2160']}';
       setState(() => _tierInfo = info);
       log.write('tier-info: $info');
     } catch (e) {
@@ -1207,9 +1215,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
             break;
           }
         }
-        if (dvMode != null || outmode != null || capture || hideDebug) {
+        final String? colorMode = File('${dir.path}/color_sdr').existsSync()
+            ? 'sdr'
+            : File('${dir.path}/color_hdr').existsSync()
+                ? 'hdr'
+                : File('${dir.path}/color_auto').existsSync()
+                    ? 'auto'
+                    : null;
+        if (dvMode != null ||
+            outmode != null ||
+            colorMode != null ||
+            capture ||
+            hideDebug) {
           await Future.delayed(const Duration(seconds: 1));
           final platform = await controller.platform.future;
+          if (colorMode != null) {
+            await (platform as dynamic).setTargetColorspace(colorMode);
+            _colorChoice = colorMode;
+            log.write('target-colorspace=$colorMode (marker)');
+          }
           if (File('${dir.path}/dovi_gate').existsSync()) {
             await (platform as dynamic).setProperty('hdr-film-strength', '0.5');
             log.write('gate-test hdr-film-strength=0.5');
@@ -1251,6 +1275,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
         String? tierMarker;
         for (final t in const [
           'auto',
+          'L0',
+          'L1',
+          'L2',
+          'L3',
           'L4a',
           'L4b',
           'L4c',
@@ -1261,6 +1289,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           'L5e',
           'L6a',
           'L6b',
+          'L6ba',
           'L6c',
           'L7',
         ]) {

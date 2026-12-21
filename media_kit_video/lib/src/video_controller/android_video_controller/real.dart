@@ -300,6 +300,16 @@ class AndroidVideoController extends PlatformVideoController {
       final voValue = effectiveVo;
       final vidValue = 'auto';
       final preset = _tierState != null ? _currentPreset : null;
+      final hdrAvailable = _tierState?.profile.hdrOutput ?? false;
+      // True HDR10 direct output: only for L0-L3 (or manual color override
+      // 'hdr') when the device exposes EGL BT.2020 PQ + an HDR display.
+      final bool hdrOut = _colorOverride == 'hdr' ||
+          (_colorOverride == null &&
+              (preset?.hdrOutput ?? false) &&
+              hdrAvailable);
+      debugPrint('media_kit: widListener tier=${preset?.tier} hdrOut=$hdrOut '
+          'presetHdr=${preset?.hdrOutput} hdrAvail=$hdrAvailable '
+          'lutFast=${preset?.lutFast} colorOverride=$_colorOverride');
       // It is important to re-initialize --vo after --android-surface-size.
       await setProperty('vo', 'null');
       // `gpu-api=opengl` + `gpu-context=android` are re-applied together with
@@ -311,6 +321,9 @@ class AndroidVideoController extends PlatformVideoController {
         'wid': widValue,
         'gpu-api': 'opengl',
         'gpu-context': 'android',
+        // Must be set before `vo`: both options have UPDATE_VO change flags.
+        'android-colorspace': hdrOut ? 'bt2020-pq' : 'auto',
+        'egl-output-format': hdrOut ? 'rgb10_a2' : 'auto',
         'vo': voValue,
         // `hwdec` must be applied *after* the VO exists: the MediaCodec
         // zero-copy interop (`aimagereader`) is registered by the VO, and
@@ -332,17 +345,38 @@ class AndroidVideoController extends PlatformVideoController {
         // Not doing so causes error "Could not open codec." & video never gets rendered.
         if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
       };
-      if (preset != null && preset.forceSdr && _colorOverride == null) {
-        props['target-trc'] = 'gamma2.2';
-        props['target-prim'] = 'bt.709';
-        props['target-peak'] = '100';
-        props['tone-mapping-mode'] = 'rgb';
-        // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
-        // chain of pow() per pixel at output resolution. Use the cheap
-        // per-channel clip for the vo_gpu tiers (L6a/L6b/L6c) so the
-        // single-pass P5 path stays within the low-end GPU budget.
-        if (preset.vo == 'gpu') {
-          props['tone-mapping'] = 'mobius';
+      // vo_gpu P5 LUT shader fast path (L6ba): replaces the per-channel pow()
+      // chain (PQ EOTF + gamma2.2) with static 1D LUT lookups.
+      props['dovi-lut-fast'] = (preset?.lutFast ?? false) ? 'yes' : 'no';
+      if (hdrOut) {
+        // PQ/BT.2020 target into the 10-bit BT.2020 PQ EGL surface: no SDR
+        // tone-map round trip (true HDR10 direct output).
+        if (_colorOverride == null) {
+          props['target-trc'] = 'pq';
+          props['target-prim'] = 'bt.2020';
+          props['target-peak'] = '1000';
+        }
+      } else if (_colorOverride == null) {
+        // HDR presets that fell back to SDR (device without HDR output) also
+        // use the explicit 100-nit SDR target instead of the darker auto target.
+        if (preset != null && (preset.forceSdr || preset.hdrOutput)) {
+          props['target-trc'] = 'gamma2.2';
+          props['target-prim'] = 'bt.709';
+          props['target-peak'] = '100';
+          props['tone-mapping-mode'] = 'rgb';
+          // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
+          // chain of pow() per pixel at output resolution. Use mobius for the
+          // vo_gpu tiers (L6a/L6b/L6ba/L6c) so the single-pass P5 path stays
+          // within the low-end GPU budget.
+          if (preset.vo == 'gpu') {
+            props['tone-mapping'] = 'mobius';
+          }
+        } else {
+          // Reset any previous tier's forced target (e.g. switching from an
+          // HDR tier back to a gpu-next SDR tier).
+          props['target-trc'] = 'auto';
+          props['target-prim'] = 'auto';
+          props['target-peak'] = 'auto';
         }
       }
       await setProperties(props);
@@ -869,6 +903,8 @@ class AndroidVideoController extends PlatformVideoController {
         'fastPath': preset.fastPath,
         'forceSdr': preset.forceSdr,
         'p5Copy': preset.p5Copy,
+        'hdrOutput': preset.hdrOutput,
+        'lutFast': preset.lutFast,
       },
       'hwdec': _effectiveHwdec,
       'vo': effectiveVo,

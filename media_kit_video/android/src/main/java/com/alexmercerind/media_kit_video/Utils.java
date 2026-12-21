@@ -262,6 +262,40 @@ public abstract class Utils {
             o.put("p010", p010);
             o.put("nv12", nv12);
             o.put("dvDecoder", dvDecoder);
+
+            // True HDR10 direct output capability: EGL BT.2020 PQ window
+            // surface (EGL_EXT_gl_colorspace_bt2020_pq) + HDR10/HLG display.
+            boolean eglPq = false;
+            try {
+                EGLDisplay ed = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+                int[] ev = new int[2];
+                if (ed != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(ed, ev, 0, ev, 1)) {
+                    String eext = EGL14.eglQueryString(ed, 0x3055 /* EGL_EXTENSIONS */);
+                    eglPq = eext != null && eext.contains("EGL_EXT_gl_colorspace_bt2020_pq");
+                }
+            } catch (Throwable ignored) {
+            }
+            boolean hdrDisplay = false;
+            try {
+                DisplayManager hdm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                if (hdm != null) {
+                    Display hd = hdm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (hd != null) {
+                        Display.HdrCapabilities hc = hd.getHdrCapabilities();
+                        if (hc != null) {
+                            for (int t : hc.getSupportedHdrTypes()) {
+                                if (t == Display.HdrCapabilities.HDR_TYPE_HDR10
+                                        || t == Display.HdrCapabilities.HDR_TYPE_HLG) {
+                                    hdrDisplay = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            o.put("hdrOutput", eglPq && hdrDisplay);
+            Log.i(TAG, "hdrOutput: eglPq=" + eglPq + " hdrDisplay=" + hdrDisplay);
         } catch (Throwable e) {
             Log.e(TAG, "deviceProfileJson", e);
         }

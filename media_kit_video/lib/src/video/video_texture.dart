@@ -8,6 +8,8 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video_controls/media_kit_video_controls.dart';
 
@@ -694,16 +696,34 @@ class _PlatformVideoView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (Platform.isAndroid) {
-      return AndroidView(
+      // Hybrid composition (initExpensiveAndroidView): the SurfaceView is
+      // added directly to the FlutterView hierarchy on the primary display.
+      // The default AndroidView path hosts platform views on a Flutter
+      // VirtualDisplay (flutter-vd#0), which has no HDR capabilities, so an
+      // HDR (BT.2020 PQ) video layer would be composited as SDR and lose its
+      // HDR colors. Hybrid composition keeps the SurfaceView layer on the
+      // real display so SurfaceFlinger can switch it to HDR.
+      return PlatformViewLink(
         viewType: 'media_kit_video/video_surface_view',
-        // Only the mpv handle: sizes come through VideoOutput.Resize so there
-        // is a single source of truth.
-        creationParams: {'handle': handle.toString()},
-        creationParamsCodec: const StandardMessageCodec(),
-        layoutDirection: TextDirection.ltr,
-        // Let the Flutter gesture detector above win the arena, otherwise
-        // tap-to-show-controls stops working over the video.
-        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        surfaceFactory: (context, controller) {
+          return AndroidViewSurface(
+            controller: controller as AndroidViewController,
+            gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+            hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+          );
+        },
+        onCreatePlatformView: (params) {
+          return PlatformViewsService.initExpensiveAndroidView(
+            id: params.id,
+            viewType: 'media_kit_video/video_surface_view',
+            layoutDirection: TextDirection.ltr,
+            creationParams: {'handle': handle.toString()},
+            creationParamsCodec: const StandardMessageCodec(),
+            onFocus: () => params.onFocusChanged(true),
+          )
+            ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+            ..create();
+        },
       );
     }
     if (!Platform.isIOS) {
