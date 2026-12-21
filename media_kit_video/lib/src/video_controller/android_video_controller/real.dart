@@ -258,8 +258,9 @@ class AndroidVideoController extends PlatformVideoController {
       // candidates: Y2Y is always preferred when the device supports it (it
       // avoids the P010/NV12 copy-back). Legacy vo_gpu can also consume Y2Y
       // (its single-pass shader samples the external texture with
-      // __samplerExternal2DY2YEXT), so it only uses copy when the tier asks
-      // for it (L6a) or Y2Y is unsupported / failed at runtime.
+      // __samplerExternal2DY2YEXT), so every tier tries Y2Y first and only
+      // uses copy when Y2Y is unsupported, failed at runtime, or a tier
+      // explicitly forces p5Copy.
       final preset = _tierState != null ? _currentPreset : null;
       final forceCopy = preset?.p5Copy ?? false;
       if (!forceCopy && _yuvTargetSupported && !_y2yFailed) {

@@ -217,7 +217,7 @@ class TierPreset {
   final String outputMode; // '1440' / '1080' / '720' / '540'
   final bool fastPath; // gpu-next DV fast path on
   final bool forceSdr;
-  final bool p5Copy; // P5 must use copy-back (old vo_gpu)
+  final bool p5Copy; // true = force mediacodec-copy for P5; false = Y2Y first, copy on failure
 
   const TierPreset({
     required this.tier,
@@ -288,13 +288,15 @@ TierPreset presetForTier(String tier) {
         p5Copy: false,
       );
     case 'L6a':
+      // L6a: same vo_gpu 720p path as L6b; P5 also tries Y2Y first and only
+      // falls back to mediacodec-copy when Y2Y is unavailable / fails.
       return const TierPreset(
         tier: 'L6a',
         vo: 'gpu',
         outputMode: '720',
         fastPath: false,
         forceSdr: true,
-        p5Copy: true,
+        p5Copy: false,
       );
     case 'L6b':
       // L6b: legacy vo_gpu + Y2Y zero-copy P5/P8 (no AVFrame memcpy) with the
@@ -319,13 +321,15 @@ TierPreset presetForTier(String tier) {
         p5Copy: false,
       );
     default:
+      // L7: fallback tier; P5 still prefers Y2Y (gpu-next supports it) and
+      // falls back to mediacodec-copy on devices without Y2Y or on failure.
       return const TierPreset(
         tier: 'L7',
         vo: 'gpu-next',
         outputMode: '720',
         fastPath: true,
         forceSdr: true,
-        p5Copy: true,
+        p5Copy: false,
       );
   }
 }
