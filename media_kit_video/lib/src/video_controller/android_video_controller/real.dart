@@ -432,9 +432,14 @@ class AndroidVideoController extends PlatformVideoController {
         await setProperty('vid', 'auto');
       }
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
-      // without jumping the user to the start of the media.
+      // without jumping the user to the start of the media. On the very first
+      // VO creation (right after open, position ~0) the seek is skipped: it
+      // would restart the decoder that was just started and add startup time.
       final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      if (currentPosition > const Duration(milliseconds: 500)) {
+        await player.seek(currentPosition);
+      }
+      _appliedPipelineSignature = _pipelineSignature();
       _verifyHwdec();
     });
   }
@@ -612,7 +617,13 @@ class AndroidVideoController extends PlatformVideoController {
     } catch (_) {
       highFps = false;
     }
-    if (profile == _dolbyVisionProfile && highFps == _highFps) {
+    if (profile == _dolbyVisionProfile) {
+      // fps is diagnostic only: it does not change the render pipeline, so
+      // never rebuild the VO just because it was learned.
+      if (highFps != _highFps) {
+        _highFps = highFps;
+        await _publishTierProps();
+      }
       return;
     }
     _dolbyVisionProfile = profile;
@@ -640,11 +651,69 @@ class AndroidVideoController extends PlatformVideoController {
     }
     // The tier can differ per content type (SDR vs P5/P8): vo, output size,
     // SDR target and hwdec (Y2Y vs copy / legacy vo_gpu) may all change when
-    // the profile becomes known. Re-run the full VO reconfiguration.
-    if (wid.value == null || wid.value == 0) {
+    // the profile becomes known. Only rebuild when the effective pipeline
+    // really changed (e.g. the HDR hint already configured P5 correctly);
+    // otherwise this would tear down the decoder for nothing.
+    if (_pipelineSignature() == _appliedPipelineSignature) {
       return;
     }
-    await widListener();
+    _scheduleVoRebuild();
+  }
+
+  /// Effective render-pipeline inputs that a VO rebuild depends on. Used to
+  /// skip pointless rebuilds when only metadata (DV profile / fps) was learned
+  /// after playback started.
+  String _pipelineSignature() {
+    final preset = _tierState != null ? _currentPreset : null;
+    final hdrAvailable = _tierState?.profile.hdrOutput ?? false;
+    final wantHdr = _colorOverride == 'hdr' ||
+        (_colorOverride == null &&
+            (preset?.hdrOutput ?? false) &&
+            _sourceIsHdr);
+    final hdrOut = wantHdr && hdrAvailable;
+    final sdrTarget = _colorOverride == 'sdr' ||
+        (preset != null &&
+            (preset.forceSdr || preset.hdrOutput) &&
+            !hdrOut) ||
+        (wantHdr && !hdrAvailable);
+    return [
+      effectiveVo,
+      _effectiveHwdec,
+      preset?.tier ?? '',
+      preset?.outputMode ?? '',
+      preset?.fastPath ?? false,
+      preset?.lutFast ?? false,
+      hdrOut,
+      sdrTarget,
+      _colorOverride ?? '',
+      _effectiveOutputMode,
+      _doviFastUserSet ? _doviFastPath : (preset?.fastPath ?? true),
+      _doviFastUserSet ? _doviFastGamut : 'off',
+      preset?.lutFast ?? false,
+      _dolbyVisionProfile == 5,
+    ].join('|');
+  }
+
+  String? _appliedPipelineSignature;
+
+  /// Best-effort pre-open hint from a fast container probe (main.dart):
+  /// whether the file is HDR / Dolby Vision and its DV profile. Lets the
+  /// first VO be created with the HDR target + P5 hwdec already, so opening a
+  /// P5 / HDR file no longer tears the VO down and restarts MediaCodec once
+  /// the real metadata arrives. Runtime detection stays authoritative.
+  Future<void> setHdrHint(bool hdr, int dvProfile) async {
+    var changed = false;
+    if (hdr && !_sourceIsHdr) {
+      _sourceIsHdr = true;
+      changed = true;
+    }
+    if (dvProfile > 0 && _dolbyVisionProfile != dvProfile) {
+      _dolbyVisionProfile = dvProfile;
+      changed = true;
+    }
+    if (changed && wid.value != null && wid.value != 0) {
+      await widListener();
+    }
   }
 
   /// 测试/诊断：切到软解（hwdec=no）或恢复自动硬解。
@@ -775,9 +844,7 @@ class AndroidVideoController extends PlatformVideoController {
     if (hdr != _sourceIsHdr) {
       _sourceIsHdr = hdr;
       debugPrint('media_kit: source gamma=$gamma hdr=$hdr');
-      if (wid.value != null && wid.value != 0) {
-        await widListener();
-      }
+      _scheduleVoRebuild();
     }
   }
 
@@ -876,6 +943,32 @@ class AndroidVideoController extends PlatformVideoController {
         });
       },
     );
+  }
+
+  /// Coalesces VO rebuilds requested by async content detection (HDR source,
+  /// DV profile) into a single widListener() call. The tracks and video-params
+  /// events both fire right after open and each used to call widListener(),
+  /// so every P5/HDR start tore the VO down and restarted MediaCodec twice
+  /// (visible as extra startup time and `POC` / `Both surface ... NULL` spam).
+  bool _voRebuildScheduled = false;
+  Timer? _voRebuildTimer;
+
+  void _scheduleVoRebuild() {
+    if (wid.value == null || wid.value == 0) {
+      return;
+    }
+    if (_voRebuildScheduled) {
+      return;
+    }
+    _voRebuildScheduled = true;
+    _voRebuildTimer?.cancel();
+    _voRebuildTimer = Timer(const Duration(milliseconds: 120), () async {
+      _voRebuildScheduled = false;
+      if (wid.value == null || wid.value == 0) {
+        return;
+      }
+      await widListener();
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -1297,6 +1390,7 @@ class AndroidVideoController extends PlatformVideoController {
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
     _tierMonitor?.cancel();
+    _voRebuildTimer?.cancel();
     super.dispose();
     wid.dispose();
     wid.removeListener(widListener);
@@ -1336,7 +1430,16 @@ class AndroidVideoController extends PlatformVideoController {
                     );
                     final int id = call.arguments['id'];
                     final int wid = call.arguments['wid'];
-                    _controllers[handle]?.rect.value = rect;
+                    // SurfaceView mode (id == -1) reports the SurfaceView's
+                    // own pixel size here (e.g. the full-screen provisional
+                    // surface); the layout rect must be the video's real
+                    // size, which comes from video-params. Letting the
+                    // provisional size overwrite rect laid the video out as
+                    // a portrait full-screen surface and stretched the first
+                    // frames until video-params snapped it back.
+                    if (id >= 0) {
+                      _controllers[handle]?.rect.value = rect;
+                    }
                     _controllers[handle]?.id.value = id;
                     _controllers[handle]?.wid.value = wid;
                     break;

@@ -64,10 +64,105 @@ Future<String?> _findAutoplayFile() async {
   return null;
 }
 
+/// Best-effort fast probe of a local MP4: walks the top-level boxes to the
+/// `moov` box, then looks for Dolby Vision configuration (`dvcC`/`dvvC`, the
+/// profile is 5 or 8) and an HDR transfer in `colr`/`nclx` (PQ = 16, HLG = 18).
+/// Returns `(isHdr, dvProfile)`; anything unknown (MKV, missing boxes, IO
+/// errors) returns `(false, 0)` and the runtime metadata detection in
+/// AndroidVideoController stays the source of truth.
+(bool, int) probeMp4Hdr(String path) {
+  try {
+    final file = File(path);
+    if (!file.existsSync()) return (false, 0);
+    final raf = file.openSync();
+    try {
+      final fileLen = raf.lengthSync();
+      var pos = 0;
+      var steps = 0;
+      int moovStart = -1;
+      var moovSize = 0;
+      while (pos + 8 <= fileLen && steps++ < 512) {
+        raf.setPositionSync(pos);
+        final head = raf.readSync(16);
+        if (head.length < 8) break;
+        var size = (head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3];
+        final type = String.fromCharCodes(head.sublist(4, 8));
+        var headerLen = 8;
+        if (size == 1) {
+          if (head.length < 16) break;
+          final hi = (head[8] << 24) | (head[9] << 16) | (head[10] << 8) | head[11];
+          final lo = (head[12] << 24) | (head[13] << 16) | (head[14] << 8) | head[15];
+          size = (hi << 32) | lo;
+          headerLen = 16;
+        } else if (size == 0) {
+          size = fileLen - pos;
+        }
+        if (size < headerLen) break;
+        if (type == 'moov') {
+          moovStart = pos + headerLen;
+          moovSize = size - headerLen;
+          break;
+        }
+        pos += size;
+      }
+      if (moovStart < 0 || moovSize <= 0 || moovSize > 32 * 1024 * 1024) {
+        return (false, 0);
+      }
+      raf.setPositionSync(moovStart);
+      final data = raf.readSync(moovSize);
+      var dv = false;
+      var profile = 0;
+      var hdr = false;
+      for (var i = 0; i + 8 <= data.length; i++) {
+        final fourcc = String.fromCharCodes(data.sublist(i, i + 4));
+        if (fourcc == 'dvcC' || fourcc == 'dvvC') {
+          if (i + 8 <= data.length) {
+            dv = true;
+            // payload: major(1) minor(1) profile(7 bits)+level(6)...
+            final p = data[i + 6] >> 1;
+            if (p > 0 && p < 16) profile = p;
+          }
+        } else if (fourcc == 'colr') {
+          if (i + 12 <= data.length &&
+              data[i + 4] == 0x6e &&
+              data[i + 5] == 0x63 &&
+              data[i + 6] == 0x6c &&
+              data[i + 7] == 0x78) {
+            final trc = (data[i + 10] << 8) | data[i + 11];
+            if (trc == 16 || trc == 18) hdr = true;
+          }
+        }
+      }
+      if (dv) hdr = true;
+      return (hdr, profile);
+    } finally {
+      raf.closeSync();
+    }
+  } catch (_) {
+    return (false, 0);
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
-  await log.start();
+  // Never let a native library load failure leave the app on a blank white
+  // launch screen (seen on Android 7.1 / OPPO R9s): keep an error message and
+  // still render the home UI so the reason is visible and a log can be saved.
+  String? initError;
+  try {
+    MediaKit.ensureInitialized();
+  } catch (e) {
+    initError = 'MediaKit 初始化失败: $e';
+    debugPrint('media_kit_simple: $initError');
+  }
+  try {
+    await log.start();
+  } catch (e) {
+    debugPrint('media_kit_simple: log.start failed: $e');
+  }
+  if (initError != null) {
+    log.write(initError);
+  }
   SchedulerBinding.instance.addTimingsCallback(frameStats.add);
   Timer.periodic(const Duration(seconds: 1), (_) {
     final summary = frameStats.take();
@@ -75,11 +170,14 @@ Future<void> main() async {
       log.write('ui $summary');
     }
   });
-  final autoplayPath = await _findAutoplayFile();
+  String? autoplayPath;
+  try {
+    autoplayPath = await _findAutoplayFile();
+  } catch (_) {}
   if (autoplayPath != null) {
     log.write('autoplay file=$autoplayPath');
   }
-  runApp(SimpleApp(autoplayPath: autoplayPath));
+  runApp(SimpleApp(autoplayPath: autoplayPath, initError: initError));
 }
 
 const _channel = MethodChannel('media_kit_simple/storage');
@@ -210,9 +308,10 @@ class FrameStats {
 }
 
 class SimpleApp extends StatelessWidget {
-  const SimpleApp({super.key, this.autoplayPath});
+  const SimpleApp({super.key, this.autoplayPath, this.initError});
 
   final String? autoplayPath;
+  final String? initError;
 
   @override
   Widget build(BuildContext context) {
@@ -220,15 +319,16 @@ class SimpleApp extends StatelessWidget {
       title: 'media_kit simple',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true),
-      home: HomeScreen(autoplayPath: autoplayPath),
+      home: HomeScreen(autoplayPath: autoplayPath, initError: initError),
     );
   }
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.autoplayPath});
+  const HomeScreen({super.key, this.autoplayPath, this.initError});
 
   final String? autoplayPath;
+  final String? initError;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -431,9 +531,22 @@ class _HomeScreenState extends State<HomeScreen> {
         icon: const Icon(Icons.video_file),
         label: const Text('导入视频'),
       ),
-      body: files.isEmpty
-          ? const Center(child: Text('点右下角导入一个本地视频'))
-          : ListView.builder(
+      body: Column(
+        children: [
+          if (widget.initError != null)
+            Container(
+              width: double.infinity,
+              color: Colors.red.shade900,
+              padding: const EdgeInsets.all(12),
+              child: SelectableText(
+                widget.initError!,
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+          Expanded(
+            child: files.isEmpty
+                ? const Center(child: Text('点右下角导入一个本地视频'))
+                : ListView.builder(
               itemCount: files.length,
               itemBuilder: (context, index) {
                 final path = files[index];
@@ -454,6 +567,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 );
               },
             ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1158,20 +1274,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     try {
       plat = await controller.platform.future
           .timeout(const Duration(seconds: 12));
-      // Wait briefly for the Android SurfaceView (wid) to exist before opening
-      // the media (same 2s budget as before). On phones the surface is ready
-      // almost immediately, so the tier chosen above is applied before the
-      // first frame; on slow TVs the SurfaceView creation is kicked off by the
-      // media open itself, so do not block it for too long.
-      final deadline = DateTime.now().add(const Duration(seconds: 2));
-      bool ready() {
-        final r = plat.rect.value;
-        return r != null && r.width > 1 && r.height > 1;
-      }
-      while (!ready() && DateTime.now().isBefore(deadline)) {
-        await Future.delayed(const Duration(milliseconds: 30));
-      }
-      log.write('surface wait done rect=${plat.rect.value}');
     } catch (_) {
       plat = null;
     }
@@ -1179,6 +1281,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // 测试用标记（仅调试）：在 player.open 之前处理，确保档位/颜色/输出规格
     // 起播前就位：tier_<id> 强制档位、tier_auto 自动、rerun_bench 重跑分、
     // dvfast*/outmode_*/color_*/hdr_gamma_* 等。seek_ms 在打开后再定位。
+    // Pre-open HDR/DV hint: lets the first VO be created directly with the
+    // HDR target (+P5 hwdec) instead of rebuilding after open (saves the
+    // MediaCodec restart + tinted first frames on P5/HDR files).
+    if (plat != null) {
+      try {
+        final (hdr, dvProfile) = probeMp4Hdr(widget.path);
+        if (hdr || dvProfile > 0) {
+          await plat.setHdrHint(hdr, dvProfile);
+          log.write('hdr-probe hdr=$hdr dvProfile=$dvProfile');
+        }
+      } catch (_) {}
+    }
+
     int? seekMs;
     try {
       final dir = await getExternalStorageDirectory();
@@ -1299,6 +1414,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
     } catch (e) {
       log.write('debug markers failed: $e');
+    }
+
+    // Wait briefly for the Android SurfaceView (wid) to exist before opening
+    // the media. This happens AFTER the tier/colour markers above, so the
+    // first SurfaceView attaches straight to the final tier instead of
+    // creating a VO with the default tier and rebuilding it immediately.
+    // On phones the surface is ready almost immediately; on slow TVs the
+    // SurfaceView creation is kicked off by the media open itself, so do not
+    // block it for too long (2s).
+    if (plat != null) {
+      try {
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        bool ready() {
+          final w = plat.wid.value;
+          return w != null && w != 0;
+        }
+        while (!ready() && DateTime.now().isBefore(deadline)) {
+          await Future.delayed(const Duration(milliseconds: 30));
+        }
+        log.write('surface wait done wid=${plat.wid.value}');
+      } catch (_) {}
     }
     if (mounted) _refreshTierInfo();
     await player.open(Media(widget.path));

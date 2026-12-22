@@ -574,12 +574,21 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                         // a sane size instead of 1x1.
                                         final mqSize =
                                             MediaQuery.sizeOf(context);
+                                        // Before the first video-params event
+                                        // (rect == null) only the 16:9
+                                        // provisional surface exists so the
+                                        // SurfaceView (and therefore mpv's
+                                        // --wid) is created early. Using the
+                                        // full portrait screen here made the
+                                        // first decoded frames stretch to
+                                        // fill the screen until video-params
+                                        // arrived and the layout snapped back.
                                         final layoutRect = rect ??
                                             Rect.fromLTWH(
                                               0,
                                               0,
                                               mqSize.width * dpr,
-                                              mqSize.height * dpr,
+                                              mqSize.width * dpr * 9 / 16,
                                             );
                                         if ((id != null || isPlatformView) &&
                                             (rect != null || isPlatformView) &&
