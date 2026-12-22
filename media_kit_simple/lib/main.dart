@@ -693,6 +693,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _showDebug = true;
   bool _captureMode = false;
   Timer? _hideControlsTimer;
+  // The page route's push animation must finish before the player is shown
+  // and started: creating the SurfaceView / VO / opening the media during
+  // the slide-in transition made the first frames appear mid-animation and
+  // then flash once the transition settled.
+  bool _routeReady = false;
+  bool _routeWaitStarted = false;
+  bool _started = false;
+  Timer? _routeFallback;
+  String _tierId = '';
 
   // ---------------------------------------------------------------------
   // 临时性能对比开关（验证 4K 掉帧是否来自 libplacebo 渲染开销）
@@ -994,7 +1003,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           'fast fps: 720=${fast['720']} 1080=${fast['1080']} 1440=${fast['1440']} 4k=${fast['2160']} '
           'upload4k: nv12=${bw['nv12UploadFps4k']} p010=${bw['p010UploadFps4k']}\n'
           'full fps: 720=${full['720']} 1080=${full['1080']} 1440=${full['1440']} 4k=${full['2160']}';
-      setState(() => _tierInfo = info);
+      setState(() {
+        _tierInfo = info;
+        _tierId = '${map['tier'] ?? ''}';
+      });
       log.write('tier-info: $info');
     } catch (e) {
       log.write('tier-info failed: $e');
@@ -1260,7 +1272,42 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }),
     );
     _scheduleHideControls();
-    _start();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_routeReady || _routeWaitStarted) return;
+    _routeWaitStarted = true;
+    final route = ModalRoute.of(context);
+    final animation = route?.animation;
+    if (animation == null || animation.isCompleted) {
+      _onRouteReady();
+      return;
+    }
+    void onStatus(AnimationStatus status) {
+      if (status == AnimationStatus.completed) {
+        animation.removeStatusListener(onStatus);
+        _onRouteReady();
+      }
+    }
+
+    animation.addStatusListener(onStatus);
+    // Safety net: never leave the screen black if the route has no animation.
+    _routeFallback = Timer(const Duration(milliseconds: 700), _onRouteReady);
+  }
+
+  void _onRouteReady() {
+    _routeFallback?.cancel();
+    _routeFallback = null;
+    if (_routeReady || !mounted) return;
+    // Mount the Video (and create the SurfaceView) only now that the route
+    // transition is over, then start loading.
+    setState(() => _routeReady = true);
+    if (!_started) {
+      _started = true;
+      _start();
+    }
   }
 
   Future<void> _start() async {
@@ -1436,7 +1483,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
         log.write('surface wait done wid=${plat.wid.value}');
       } catch (_) {}
     }
-    if (mounted) _refreshTierInfo();
+    // Tier info (debug overlay's tier id / score) must be ready before the
+    // first frame, otherwise the overlay shows `tier=()` during the first
+    // seconds while the picture is already playing.
+    if (mounted) await _refreshTierInfo();
     await player.open(Media(widget.path));
     if (seekMs != null) {
       // 等文件加载/首帧就绪后再暂停定位（否则 seek 可能被忽略，停在黑帧），
@@ -1473,6 +1523,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     timer?.cancel();
     _hideControlsTimer?.cancel();
+    _routeFallback?.cancel();
     SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     for (final subscription in subscriptions) {
@@ -1501,7 +1552,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
             // 关闭 media_kit 自带的 AdaptiveVideoControls（它的全屏按钮会
             // push 新路由 + 第二个 Video/SurfaceView，导致进/出全屏重建 VO、
             // 重新加载）。这里用自定义播放/全屏控制。
-            Video(controller: controller, controls: null),
+            if (_routeReady)
+              Video(controller: controller, controls: null)
+            else
+              const ColoredBox(color: Colors.black, child: SizedBox.expand()),
             // 点击画面/空白切换控制层显隐；半透明 hit test，按钮在更上层
             // 各自消费点击。
             GestureDetector(
@@ -1593,7 +1647,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               Text(
                                 '${_rangeLabel()} | 设定 vo=$_voChoice hw=$_hwdecChoice '
                                 'fmt=$_pixelFormatChoice color=$_colorChoice dvfast=$_doviFastPathChoice out=$_outputMode '
-                                'tier=${_stat('user-data/tier')}(${_stat('user-data/tier-score')})',
+                                'tier=${_stat('user-data/tier').isNotEmpty ? _stat('user-data/tier') : (_tierId.isEmpty ? '-' : _tierId)}(${_stat('user-data/tier-score').isNotEmpty ? _stat('user-data/tier-score') : '-'})',
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 10.5,

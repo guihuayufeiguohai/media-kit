@@ -323,10 +323,28 @@ class AndroidVideoController extends PlatformVideoController {
       }
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
-      // `0x0` means "use the ANativeWindow size"; it avoids pinning a 1x1
-      // surface when the size is not known yet.
-      final (surfaceWidth, surfaceHeight) =
-          width <= 1 || height <= 1 ? (0, 0) : _resolveOutputSize(width, height);
+      // Before video-params arrives the video size is unknown. For explicit
+      // tier output modes assume 16:9 and resolve the tier's real output size
+      // (e.g. L6ba -> 1280x720), so the first VO/frames are already at the
+      // tier resolution. `0x0` used to let mpv render the first frames at the
+      // full panel size (e.g. 1920x1080 on the TV) until video-params set the
+      // size; on low-end TVs that showed wrong colour/fps for the first
+      // seconds while the progress bar stayed at 0. 'auto' keeps 0x0 (the
+      // ANativeWindow size).
+      int surfaceWidth;
+      int surfaceHeight;
+      if (width > 1 && height > 1) {
+        final s = _resolveOutputSize(width, height);
+        surfaceWidth = s.$1;
+        surfaceHeight = s.$2;
+      } else if (_effectiveOutputMode == 'auto') {
+        surfaceWidth = 0;
+        surfaceHeight = 0;
+      } else {
+        final s = _resolveOutputSize(16, 9);
+        surfaceWidth = s.$1;
+        surfaceHeight = s.$2;
+      }
       final surfaceSize = [surfaceWidth, surfaceHeight].join('x');
       _surfaceSize = surfaceSize;
       final androidSurfaceSizeValue = surfaceSize;
@@ -617,6 +635,11 @@ class AndroidVideoController extends PlatformVideoController {
     } catch (_) {
       highFps = false;
     }
+    if (profile == null && _dolbyVisionProfile != null) {
+      // Dolby Vision profile property not parsed yet (empty right after
+      // open): keep the pre-open probe hint instead of flapping to unknown.
+      return;
+    }
     if (profile == _dolbyVisionProfile) {
       // fps is diagnostic only: it does not change the render pipeline, so
       // never rebuild the VO just because it was learned.
@@ -838,6 +861,11 @@ class AndroidVideoController extends PlatformVideoController {
           .trim()
           .toLowerCase();
     } catch (_) {}
+    if (gamma.isEmpty) {
+      // video-params is not parsed yet: keep the current/hinted state instead
+      // of flapping back to SDR and rebuilding the VO for nothing.
+      return;
+    }
     final hdr = gamma == 'pq' ||
         gamma == 'hlg' ||
         gamma.startsWith('dolbyvision');
