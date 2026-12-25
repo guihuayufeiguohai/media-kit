@@ -66,11 +66,50 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
                 result.success(null);
                 break;
             }
+            case "VideoOutputManager.CreateOffscreen": {
+                final long handle = Long.parseLong(call.argument("handle").toString());
+                final int width = Integer.parseInt(call.argument("width").toString());
+                final int height = Integer.parseInt(call.argument("height").toString());
+                videoOutputManager.createOffscreen(handle, width, height, (id, wid, w, h) -> channel.invokeMethod("VideoOutput.Resize", new HashMap<String, Object>() {{
+                    put("handle", handle);
+                    put("id", id);
+                    put("wid", wid);
+                    put("rect", new HashMap<String, Object>() {{
+                        put("left", 0);
+                        put("top", 0);
+                        put("width", w);
+                        put("height", h);
+                    }});
+                }}));
+                result.success(null);
+                break;
+            }
+            case "VideoOutputManager.SetOffscreenSize": {
+                final long handle = Long.parseLong(call.argument("handle").toString());
+                final int width = Integer.parseInt(call.argument("width").toString());
+                final int height = Integer.parseInt(call.argument("height").toString());
+                videoOutputManager.setOffscreenSize(handle, width, height);
+                result.success(null);
+                break;
+            }
+            case "Utils.BenchmarkClip": {
+                final String asset = call.argument("asset") == null
+                        ? "bench_720p.mp4" : call.argument("asset").toString();
+                result.success(Utils.benchmarkClipPath(appContext, asset));
+                break;
+            }
             case "VideoOutputManager.SetSurfaceSize": {
                 final long handle = Long.parseLong(call.argument("handle"));
                 final int width = Integer.parseInt(call.argument("width"));
                 final int height = Integer.parseInt(call.argument("height"));
                 videoOutputManager.setSurfaceSize(handle, width, height);
+                result.success(null);
+                break;
+            }
+            case "VideoOutputManager.SetSurfaceVisible": {
+                final long handle = Long.parseLong(call.argument("handle").toString());
+                final boolean visible = Boolean.TRUE.equals(call.argument("visible"));
+                VideoSurfaceView.setVisibleForHandle(handle, visible);
                 result.success(null);
                 break;
             }
@@ -88,6 +127,10 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
                 result.success(Utils.supportsYuvTarget());
                 break;
             }
+            case "Utils.SupportsAImageReader": {
+                result.success(Utils.supportsAImageReader());
+                break;
+            }
             case "Utils.GetGlRenderer": {
                 result.success(Utils.glRenderer());
                 break;
@@ -97,7 +140,24 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
                 break;
             }
             case "Utils.BenchmarkDevice": {
-                result.success(Utils.benchmarkDeviceJson());
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        String out;
+                        try {
+                            out = Utils.benchmarkDeviceJson();
+                        } catch (Throwable e) {
+                            out = "{\"error\":\"" + String.valueOf(e).replace("\"", "'") + "\"}";
+                        }
+                        final String res = out;
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                result.success(res);
+                            }
+                        });
+                    }
+                }, "synthetic-bench").start();
                 break;
             }
             case "Utils.LoadTierState": {
@@ -107,6 +167,29 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
             case "Utils.SaveTierState": {
                 Utils.saveTierState(appContext, call.argument("state"));
                 result.success(null);
+                break;
+            }
+            case "Utils.ProbeHevc10": {
+                final boolean force = call.argument("force") != null && (Boolean) call.argument("force");
+                final android.content.Context pctx = appContext;
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        String out;
+                        try {
+                            out = Utils.probeHevc10Json(pctx, force);
+                        } catch (Throwable e) {
+                            out = "{\"state\":\"unknown\",\"k4\":\"unknown\"}";
+                        }
+                        final String res = out;
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                result.success(res);
+                            }
+                        });
+                    }
+                }, "hevc10-probe-call").start();
                 break;
             }
             default: {

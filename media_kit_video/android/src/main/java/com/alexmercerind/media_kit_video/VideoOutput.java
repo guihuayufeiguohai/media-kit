@@ -7,7 +7,11 @@
  */
 package com.alexmercerind.media_kit_video;
 
+import android.graphics.PixelFormat;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
 
@@ -51,6 +55,14 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
 
     private final Object lock = new Object();
 
+    // Real render benchmark (P3): offscreen ImageReader surface used instead of
+    // a SurfaceView / Flutter texture. Frames are drained (acquireLatestImage +
+    // close) on a background HandlerThread so mpv keeps rendering at full
+    // speed while the GPU cost of the real vo pipeline is measured.
+    private boolean offscreen = false;
+    private ImageReader offscreenReader = null;
+    private HandlerThread offscreenThread = null;
+
     /**
      * One live SurfaceView surface per PlatformView instance (token).
      * <p>
@@ -75,21 +87,34 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     private int surfaceViewHeight = 0;
 
     VideoOutput(TextureRegistry textureRegistryReference, TextureUpdateCallback textureUpdateCallback) {
-        this.textureUpdateCallback = textureUpdateCallback;
+        this(textureRegistryReference, textureUpdateCallback, false);
+    }
 
-        surfaceProducer = textureRegistryReference.createSurfaceProducer();
-        surfaceProducer.setCallback(this);
+    VideoOutput(TextureRegistry textureRegistryReference, TextureUpdateCallback textureUpdateCallback, boolean offscreen) {
+        this.textureUpdateCallback = textureUpdateCallback;
+        this.offscreen = offscreen;
+        if (offscreen) {
+            surfaceProducer = null;
+        } else {
+            surfaceProducer = textureRegistryReference.createSurfaceProducer();
+            surfaceProducer.setCallback(this);
+        }
     }
 
     public void dispose() {
         synchronized (lock) {
-            try {
-                surfaceProducer.getSurface().release();
-            } catch (Throwable e) {
-                Log.e(TAG, "dispose", e);
+            if (offscreen) {
+                releaseOffscreenLocked();
+                surfaceEntries.clear();
+                currentSurfaceToken = 0;
+                id = -1;
+                return;
             }
             try {
-                surfaceProducer.release();
+                if (surfaceProducer != null) {
+                    surfaceProducer.getSurface().release();
+                    surfaceProducer.release();
+                }
             } catch (Throwable e) {
                 Log.e(TAG, "dispose", e);
             }
@@ -111,7 +136,66 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     }
 
     public void setSurfaceSize(int width, int height) {
+        if (offscreen) {
+            return;
+        }
         setSurfaceSize(width, height, false);
+    }
+
+    /** Real render benchmark: render into an offscreen ImageReader of this size. */
+    public void useOffscreen(int width, int height) {
+        synchronized (lock) {
+            releaseOffscreenLocked();
+            offscreen = true;
+            try {
+                final ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+                final HandlerThread thread = new HandlerThread("mk-bench-surface");
+                thread.start();
+                reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                    @Override
+                    public void onImageAvailable(ImageReader r) {
+                        try {
+                            Image image = r.acquireLatestImage();
+                            if (image != null) {
+                                image.close();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, new Handler(thread.getLooper()));
+                offscreenReader = reader;
+                offscreenThread = thread;
+                wid = newGlobalObjectRef(reader.getSurface());
+                id = -1;
+                surfaceViewWidth = width;
+                surfaceViewHeight = height;
+                textureUpdateCallback.onTextureUpdate(id, wid, width, height);
+            } catch (Throwable e) {
+                Log.e(TAG, "useOffscreen", e);
+            }
+        }
+    }
+
+    private void releaseOffscreenLocked() {
+        if (offscreenReader != null) {
+            try {
+                offscreenReader.close();
+            } catch (Throwable ignored) {
+            }
+            offscreenReader = null;
+        }
+        if (offscreenThread != null) {
+            try {
+                offscreenThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+            offscreenThread = null;
+        }
+        if (wid != 0) {
+            final long old = wid;
+            handler.postDelayed(() -> deleteGlobalObjectRef(old), 5000);
+            wid = 0;
+        }
     }
 
     private void setSurfaceSize(int width, int height, boolean force) {
@@ -132,6 +216,9 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     public void onSurfaceAvailable() {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceAvailable");
+            if (offscreen || surfaceProducer == null) {
+                return;
+            }
             if (!surfaceEntries.isEmpty()) {
                 // The SurfaceView owns the output; ignore the Flutter texture.
                 return;
@@ -146,6 +233,9 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     public void onSurfaceCleanup() {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceCleanup");
+            if (offscreen || surfaceProducer == null) {
+                return;
+            }
             if (!surfaceEntries.isEmpty()) {
                 // SurfaceView mode: the texture producer is unused.
                 return;
@@ -182,6 +272,9 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     public void setSurface(long token, android.view.Surface surface, int width, int height) {
         synchronized (lock) {
             Log.i(TAG, String.format(Locale.ENGLISH, "setSurface: token=%d %s %dx%d", token, surface, width, height));
+            if (offscreen) {
+                return;
+            }
             if (surface == null) {
                 SurfaceEntry removed = surfaceEntries.remove(token);
                 if (removed != null && removed.wid != 0) {

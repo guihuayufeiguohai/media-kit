@@ -33,6 +33,35 @@ public class VideoSurfaceView extends SurfaceView implements PlatformView, Surfa
      */
     private static final java.util.concurrent.atomic.AtomicLong NEXT_TOKEN =
             new java.util.concurrent.atomic.AtomicLong(1);
+
+    /**
+     * Live SurfaceViews per player handle. Lets the Dart side hide the native
+     * view immediately when closing the player page: hybrid-composition
+     * platform views are composited above Flutter's UI and are not clipped or
+     * transformed by route transitions, so without hiding it the video stays
+     * visible above the home page until the platform view finishes disposing.
+     */
+    private static final java.util.Map<Long, java.util.Set<VideoSurfaceView>> LIVE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void setVisibleForHandle(long handle, boolean visible) {
+        final java.util.Set<VideoSurfaceView> views = LIVE.get(handle);
+        if (views == null) {
+            return;
+        }
+        for (VideoSurfaceView view : views) {
+            // Move the SurfaceView off-screen instead of setting it INVISIBLE:
+            // an invisible SurfaceView destroys its Surface (surfaceDestroyed ->
+            // wid=0), which makes mpv drop the VO and restart the decoder in
+            // software (~2s UI stall on 4K P5). Translating keeps the Surface
+            // alive while hiding the video layer immediately.
+            final float off = 100000f;
+            view.setTranslationX(visible ? 0f : -off);
+            view.setTranslationY(visible ? 0f : -off);
+            view.invalidate();
+        }
+    }
+
     private final long handle;
     private final long token = NEXT_TOKEN.getAndIncrement();
     private final VideoOutputManager manager;
@@ -44,6 +73,8 @@ public class VideoSurfaceView extends SurfaceView implements PlatformView, Surfa
         getHolder().addCallback(this);
         // Keep the SurfaceView's surface above the FlutterView surface.
         setZOrderMediaOverlay(true);
+        LIVE.computeIfAbsent(handle, k -> java.util.Collections.newSetFromMap(
+                new java.util.concurrent.ConcurrentHashMap<>())).add(this);
     }
 
     @Override
@@ -53,6 +84,13 @@ public class VideoSurfaceView extends SurfaceView implements PlatformView, Surfa
 
     @Override
     public void dispose() {
+        final java.util.Set<VideoSurfaceView> views = LIVE.get(handle);
+        if (views != null) {
+            views.remove(this);
+            if (views.isEmpty()) {
+                LIVE.remove(handle);
+            }
+        }
         getHolder().removeCallback(this);
         manager.setSurface(handle, token, null, 0, 0);
     }

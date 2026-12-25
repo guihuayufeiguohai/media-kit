@@ -132,6 +132,51 @@ abstract class PlatformVideoController {
   }
 }
 
+/// P3 internal: describes the exact mpv pipeline a benchmark controller must
+/// render, so the measured fps matches the real playback cost of that tier.
+class RenderBenchConfig {
+  /// 'sdr' | 'hdr' | 'p5' (for logging/diagnostics only; behavior is driven
+  /// by the fields below).
+  final String kind;
+
+  /// 'gpu' (vo_gpu single pass) or 'gpu-next' (libplacebo).
+  final String vo;
+
+  /// 'sdr' = gamma2.2 / bt709 / peak 100 (vo_gpu uses mobius),
+  /// 'hdr' = true HDR direct output: android-colorspace bt2020-pq,
+  /// egl-output-format rgb10_a2, target pq / bt2020 / peak 500,
+  /// tone-mapping-exposure 7.5, bt.2390.
+  final String target;
+
+  /// libplacebo Dolby Vision fast path (`dovi-fast-path`).
+  final bool doviFastPath;
+
+  /// vo_gpu LUT fast path (`dovi-lut-fast`, only affects DV frames).
+  final bool lutFast;
+
+  /// hwdec string, e.g. `mediacodec,mediacodec-copy` (Y2Y zero-copy preferred
+  /// for P5, copy fallback) or `mediacodec-copy`.
+  final String hwdec;
+
+  const RenderBenchConfig({
+    required this.kind,
+    required this.vo,
+    required this.target,
+    this.doviFastPath = false,
+    this.lutFast = false,
+    required this.hwdec,
+  });
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'kind': kind,
+        'vo': vo,
+        'target': target,
+        'doviFastPath': doviFastPath,
+        'lutFast': lutFast,
+        'hwdec': hwdec,
+      };
+}
+
 /// {@template video_controller_configuration}
 ///
 /// VideoControllerConfiguration
@@ -222,6 +267,16 @@ class VideoControllerConfiguration {
   /// Default: `false`
   final bool outputEDR;
 
+  /// Internal: real render benchmark configuration (Android, P3). Renders
+  /// into an offscreen surface, skips auto-tier selection and runs the exact
+  /// pipeline described by [RenderBenchConfig] (SDR vo_gpu / HDR gpu-next /
+  /// P5 Dolby Vision) so render throughput can be measured without a widget.
+  /// Not meant for normal playback.
+  final RenderBenchConfig? renderBench;
+
+  /// Whether this is a real render benchmark controller.
+  bool get benchmark => renderBench != null;
+
   /// {@macro video_controller_configuration}
   const VideoControllerConfiguration({
     this.vo,
@@ -234,6 +289,7 @@ class VideoControllerConfiguration {
     this.outputMode = VideoOutputMode.texture,
     this.pixelFormat16F = false,
     this.outputEDR = false,
+    this.renderBench,
   });
 
   /// Returns a copy of this class with the given fields replaced by the new values.
@@ -248,6 +304,7 @@ class VideoControllerConfiguration {
     VideoOutputMode? outputMode,
     bool? pixelFormat16F,
     bool? outputEDR,
+    RenderBenchConfig? renderBench,
   }) =>
       VideoControllerConfiguration(
         vo: vo ?? this.vo,
@@ -263,5 +320,6 @@ class VideoControllerConfiguration {
         outputMode: outputMode ?? this.outputMode,
         pixelFormat16F: pixelFormat16F ?? this.pixelFormat16F,
         outputEDR: outputEDR ?? this.outputEDR,
+        renderBench: renderBench ?? this.renderBench,
       );
 }

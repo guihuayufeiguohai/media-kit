@@ -17,6 +17,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/src/utils/query_decoders.dart';
 import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
 import 'package:media_kit_video/src/video_controller/android_video_controller/device_tier.dart';
+import 'package:media_kit_video/src/video_controller/android_video_controller/real_benchmark.dart';
 
 /// {@template android_video_controller}
 ///
@@ -44,7 +45,13 @@ class AndroidVideoController extends PlatformVideoController {
 
   Future<void> setProperties(Map<String, String> properties) async {
     for (final entry in properties.entries) {
+      final sw = Stopwatch()..start();
       await setProperty(entry.key, entry.value);
+      final ms = sw.elapsedMilliseconds;
+      if (ms >= 20) {
+        debugPrint('media_kit: setProperty slow ${entry.key}=${entry.value} '
+            '${ms}ms');
+      }
     }
   }
 
@@ -127,12 +134,94 @@ class AndroidVideoController extends PlatformVideoController {
 
   String get outputMode => _outputMode;
 
+  /// SDR content (not HDR10/HLG and not Dolby Vision): tiers only affect
+  /// HDR/DV. SDR follows upstream mpv-android/media_kit behaviour instead:
+  /// `vo=mediacodec_embed + hwdec=mediacodec` when hardware decode can write
+  /// straight to the SurfaceView, otherwise `vo=gpu` with the upstream hwdec
+  /// list; output resolution follows the display/video size (no tier cap).
+  bool get _isSdrContent =>
+      !_sourceIsHdr && (_dolbyVisionProfile ?? 0) == 0;
+
+  /// P3 internal: real render benchmark controller (offscreen surface, fixed
+  /// SDR vo_gpu pipeline, no auto tier / embed / fps cap / downgrade).
+  bool get _benchmarkMode => configuration.benchmark;
+  RenderBenchConfig? get _benchConfig => configuration.renderBench;
+
+  /// DV profile without a backward-compatible base layer (P5, P9; compat id 0):
+  /// needs the DV reshape pipeline. P7/P8/P4 carry a standard HDR10/HLG/SDR
+  /// base layer (compat id 1/2/4) and are treated like ordinary HDR content.
+  bool get _isDvNoCompat {
+    final p = _dolbyVisionProfile ?? 0;
+    if (p == 0) return false;
+    if (_dvCompat >= 0) return _dvCompat == 0;
+    return p == 5 || p == 9;
+  }
+
+  /// Non-P5 HDR (HDR10 / HLG / P8 / P7 / P4): standard base layer, can go
+  /// through embed (original picture) unless the tier gives HDR direct output.
+  bool get _isNonP5Hdr => !_isSdrContent && !_isDvNoCompat;
+
+  /// Whether the device can run an HDR direct-output tier (L0-L3). Evaluated
+  /// from profile + benchmark (not the possibly downgraded current tier) so a
+  /// downgrade never flips the route mid-playback.
+  bool get _hdrDirectTier {
+    final st = _tierState;
+    if (st == null) return false;
+    return hdrDirectCapable(st.profile, st.bench, highFps: _highFps);
+  }
+
+  /// P2: non-P5 HDR prefers the upstream SDR-style embed route unless the
+  /// device has an HDR direct tier (L0-L3).
+  bool get _preferEmbed => _isNonP5Hdr && !_hdrDirectTier;
+
+  /// Whether `mediacodec_embed + hwdec=mediacodec` can be used right now.
+  /// Manual overrides (tier / vo / hwdec / output / color), software decode
+  /// and non-SurfaceView outputs keep the tier path (respect user choice).
+  bool get _canEmbed =>
+      _preferEmbed &&
+      mode.value == VideoOutputMode.surfaceView &&
+      configuration.hwdec != 'no' &&
+      !_dolbyVisionSoftware &&
+      _hwdecOverride == null &&
+      _voOverride == null &&
+      _colorOverride == null &&
+      _outputMode == 'auto' &&
+      _tierOverride == 'auto' &&
+      (_tierState?.profile.hevcHw ?? true) &&
+      (!_contentIsHevc10 ||
+          (_tierState?.profile.hevc10Supports(_sourceW, _sourceH) ?? true));
+
+  bool get _embedRoute => _canEmbed;
+
   /// Effective output mode: explicit user selection wins, otherwise the auto
-  /// tier preset (e.g. 1440p / 1080p / 720p / 540p).
+  /// tier preset (e.g. 1440p / 1080p / 720p / 540p). SDR ignores tiers and
+  /// keeps 'auto' (upstream: display/video resolution).
   String get _effectiveOutputMode {
     if (_outputMode != 'auto') return _outputMode;
+    if (_isSdrContent) return 'auto';
+    if (_embedRoute) return 'auto';
     if (_tierState != null) return _currentPreset.outputMode;
     return 'auto';
+  }
+
+  /// L4a-L5c on HDR-capable devices keep the BT.2020 PQ EGL surface (same as
+  /// L0-L3) and only lower the target to SDR brightness. L3 -> L5a then becomes
+  /// a live target ramp + resize on the same VO/EGL surface (no pause, no
+  /// black, decoder stays alive). Non-HDR devices keep the 8-bit SDR surface.
+  bool get _pqSdrActive {
+    if (_benchmarkMode) return false;
+    if (_colorOverride != null) return false;
+    if (_isSdrContent) return false;
+    if (_embedRoute) return false;
+    final st = _tierState;
+    if (st == null || !st.profile.hdrOutput) return false;
+    // Only on devices where HDR direct output was actually verified by the
+    // HDR benchmark (realHdr/realHdr50 non-empty). Devices with hdrOutput=true
+    // but a failing/unsupported offscreen HDR path (e.g. vivo Android 10) keep
+    // the 8-bit SDR surface as before.
+    final b = st.bench;
+    if (b.realHdr.isEmpty && b.realHdr50.isEmpty) return false;
+    return _currentPreset.pqSdr;
   }
 
   /// 计算 mpv/渲染输出尺寸。
@@ -162,6 +251,7 @@ class AndroidVideoController extends PlatformVideoController {
     }
     _outputMode = mode;
     debugPrint('media_kit: output mode=$mode');
+    await _publishTierProps();
     await lock.synchronized(() async {
       final r = rect.value;
       if (r == null) {
@@ -205,6 +295,14 @@ class AndroidVideoController extends PlatformVideoController {
   /// back to `mediacodec-copy` (P010 byte-buffer output, still hardware
   /// decoded); that path also stays as the retry when Y2Y fails to start.
   bool _yuvTargetSupported = false;
+
+  /// Whether mpv's MediaCodec zero-copy external-texture hwdec
+  /// (`aimagereader`, used by `hwdec=mediacodec`) can actually load on this
+  /// device: it needs AImageReader_newWithUsage (API 28) and the
+  /// AHardwareBuffer family (API 26), which Android 7.x/8.x system libraries
+  /// do not export. Probed via `Utils.SupportsAImageReader`; P5 additionally
+  /// needs [_yuvTargetSupported] for the Y2Y sampler.
+  bool _zeroCopyHwdec = false;
 
   /// Set when the Y2Y zero-copy decoder failed to initialize at runtime, so
   /// subsequent reconfigurations stick to the `mediacodec-copy` fallback.
@@ -250,44 +348,48 @@ class AndroidVideoController extends PlatformVideoController {
   /// color instead of dropping frames or going green.
   bool _lowEndGpu = false;
 
-  static bool _isLowEndGpu(String renderer) {
-    final r = renderer.toLowerCase();
-    // Mali-G31/G51/G52/G71/G72 are 1-3 core GPUs found on cheap TV boxes.
-    if (r.contains('mali-g31') ||
-        r.contains('mali-g51') ||
-        r.contains('mali-g52') ||
-        r.contains('mali-g71') ||
-        r.contains('mali-g72') ||
-        r.contains('mali-t720') ||
-        r.contains('mali-t760') ||
-        r.contains('mali-t820') ||
-        r.contains('mali-t830')) {
-      return true;
-    }
-    // Adreno 5xx and low-end 6xx (610/612/615/616/618/620) are too slow.
-    if (r.contains('adreno (tm) 5')) {
-      return true;
-    }
-    if (r.contains('adreno (tm) 60') ||
-        r.contains('adreno (tm) 61') ||
-        r.contains('adreno (tm) 62')) {
-      return true;
-    }
-    // PowerVR (cheap boxes / old TVs).
-    if (r.contains('powervr')) {
-      return true;
-    }
-    return false;
-  }
-
   String get _effectiveHwdec {
+    if (_benchmarkMode) {
+      return _benchConfig!.hwdec;
+    }
     if (_hwdecOverride != null) {
       return _hwdecOverride!;
+    }
+    if (_isSdrContent) {
+      // SDR follows upstream: direct SurfaceView output via
+      // vo=mediacodec_embed + hwdec=mediacodec when the hardware decoder can
+      // write to the Surface; otherwise use the upstream hwdec list
+      // (mediacodec,mediacodec-copy / mediacodec-copy on API<28, or 'no' when
+      // hardware acceleration is disabled).
+      if (_useSdrEmbedVo) return 'mediacodec';
+      return configuration.hwdec!;
     }
     if (_dolbyVisionSoftware) {
       return 'no';
     }
-    if (_dolbyVisionProfile == 5) {
+    // L7 is the software-decode tier (GPU rendering via vo_gpu, hwdec=no).
+    if (_tierState != null && _currentPreset.swDecode) {
+      return 'no';
+    }
+    final profile = _tierState?.profile;
+    // P0 gate: HEVC Main10 content beyond the probed decode capability (e.g.
+    // 4K Main10 on a 1080p-only decoder, or any Main10 when the probe says the
+    // decoder fails) goes straight to software decoding instead of waiting for
+    // a doomed MediaCodec open to fail.
+    if (profile != null &&
+        _contentIsHevc10 &&
+        !profile.hevc10Supports(_sourceW, _sourceH)) {
+      return 'no';
+    }
+    // No hardware HEVC decoder at all for HEVC content (emulators, ancient SoCs).
+    if (profile != null && !profile.hevcHw && _contentCodec.contains('hevc')) {
+      return 'no';
+    }
+    // P2: non-P5 HDR -> embed (original picture, zero GPU) when available.
+    if (_embedRoute) {
+      return 'mediacodec';
+    }
+    if (_dolbyVisionProfile == 5 || _isDvNoCompat) {
       // P5 needs raw YUV for IPT decode. Both zero-copy Y2Y and copy-back are
       // candidates: Y2Y is always preferred when the device supports it (it
       // avoids the P010/NV12 copy-back). Legacy vo_gpu can also consume Y2Y
@@ -297,16 +399,43 @@ class AndroidVideoController extends PlatformVideoController {
       // explicitly forces p5Copy.
       final preset = _tierState != null ? _currentPreset : null;
       final forceCopy = preset?.p5Copy ?? false;
-      if (!forceCopy && _yuvTargetSupported && !_y2yFailed) {
+      if (!forceCopy &&
+          _yuvTargetSupported &&
+          _zeroCopyHwdec &&
+          !_y2yFailed) {
         return 'mediacodec';
       }
       return 'mediacodec-copy';
     }
+    if (_useSdrEmbedVo) {
+      // MediaCodec renders straight into the SurfaceView (no GPU sampling,
+      // no byte-buffer copy). Only valid together with vo=mediacodec_embed.
+      return 'mediacodec';
+    }
     return configuration.hwdec!;
   }
 
+  /// SDR direct-surface path: MediaCodec renders straight into the
+  /// SurfaceView with `vo=mediacodec_embed` + `hwdec=mediacodec` (zero copy,
+  /// zero GPU work). Upstream mpv-android/media_kit use `vo=gpu + hwdec=...`
+  /// when GPU processing is needed, while `mediacodec_embed + mediacodec` is
+  /// the direct-Surface path (no GPU shader/OSD). SDR needs no tone mapping or
+  /// IPT-PQ-C2 reshaping and is independent of tiers, so use the direct path
+  /// whenever a hardware decoder is present; otherwise fall back to the
+  /// upstream `vo=gpu + hwdec` path (hardware zero-copy or software decode).
+  bool get _useSdrEmbedVo =>
+      !_benchmarkMode &&
+      (_isSdrContent) &&
+      ((_tierState?.profile.surface ?? false) ||
+          (_tierState?.profile.hevcHw ?? false)) &&
+      _hwdecOverride == null &&
+      _voOverride == null &&
+      configuration.hwdec != 'no' &&
+      !_dolbyVisionSoftware &&
+      mode.value == VideoOutputMode.surfaceView;
+
   /// Listener for updating the --wid property.
-  Future<void> widListener() {
+  Future<void> widListener({bool pauseIfHard = false}) {
     return lock.synchronized(() async {
       final widValue = wid.value?.toString() ?? '0';
       if (widValue == '0') {
@@ -319,6 +448,9 @@ class AndroidVideoController extends PlatformVideoController {
         // widListener() re-applies hwdec together with the new VO.
         await setProperty('vo', 'null');
         await setProperty('wid', '0');
+        _appliedProps = null;
+        _appliedHardKey = null;
+        _appliedPipelineSignature = null;
         return;
       }
       final width = rect.value?.width.toInt() ?? 1;
@@ -351,28 +483,43 @@ class AndroidVideoController extends PlatformVideoController {
       // When --wid is 0, vo=null is required to avoid SIGSEGV.
       final voValue = effectiveVo;
       final preset = _tierState != null ? _currentPreset : null;
-      final hdrAvailable = _tierState?.profile.hdrOutput ?? false;
+      final bc = _benchConfig;
+      final bool hdrAvailable = bc != null
+          ? (bc.target == 'hdr')
+          : (_tierState?.profile.hdrOutput ?? false);
       // True HDR10 direct output: only for L0-L3 (or manual colour override
-      // 'hdr') when the device exposes EGL BT.2020 PQ + an HDR display.
-      final bool wantHdr = _colorOverride == 'hdr' ||
-          (_colorOverride == null &&
-              (preset?.hdrOutput ?? false) &&
-              _sourceIsHdr);
+      // 'hdr', or the HDR bench variant) when the device exposes EGL
+      // BT.2020 PQ + an HDR display.
+      final bool wantHdr = bc != null
+          ? (bc.target == 'hdr')
+          : (_colorOverride == 'hdr' ||
+              (_colorOverride == null &&
+                  (preset?.hdrOutput ?? false) &&
+                  _sourceIsHdr));
       final bool hdrOut = wantHdr && hdrAvailable;
       // Explicit SDR target (gamma2.2/bt709/100) for: manual 'sdr' override,
       // SDR tier presets, or an HDR tier that fell back to SDR because the
       // device has no HDR output.
-      final bool sdrTarget = _colorOverride == 'sdr' ||
-          (preset != null &&
-              (preset.forceSdr || preset.hdrOutput) &&
-              !hdrOut) ||
-          (wantHdr && !hdrAvailable);
+      final bool sdrTarget = bc != null
+          ? !hdrOut
+          : (_colorOverride == 'sdr' ||
+              (_colorOverride == null && _isSdrContent) ||
+              (preset != null &&
+                  (preset.forceSdr || preset.hdrOutput) &&
+                  !hdrOut) ||
+              (wantHdr && !hdrAvailable));
+      // HDR-capable device + gpu-next SDR tier (L4a-L5c): keep the PQ surface,
+      // target SDR brightness. `surfacePq` decides the EGL colorspace/format.
+      final bool pqSdr = bc == null && _pqSdrActive;
+      final bool surfacePq = hdrOut || pqSdr;
       debugPrint('media_kit: widListener tier=${preset?.tier} hdrOut=$hdrOut '
-          'presetHdr=${preset?.hdrOutput} hdrAvail=$hdrAvailable '
+          'pqSdr=$pqSdr presetHdr=${preset?.hdrOutput} hdrAvail=$hdrAvailable '
           'lutFast=${preset?.lutFast} colorOverride=$_colorOverride '
           'hdrExp=${hdrOut ? _hdrExposureValue : _sdrExposureValue}');
-      // It is important to re-initialize --vo after --android-surface-size.
-      await setProperty('vo', 'null');
+      // High-frame-rate cap for L6*/L7 (vf=fpscap=24, pass-through drop) must be in
+      // place before the VO is created.
+      final vfValue = _effectiveVf;
+      _appliedVf = vfValue;
       // `gpu-api=opengl` + `gpu-context=android` are re-applied together with
       // `vo` so a surface change (rotation / resize) cannot leave gpu-next
       // probing the Vulkan Android context, which has no MediaCodec interop.
@@ -390,21 +537,28 @@ class AndroidVideoController extends PlatformVideoController {
         'gpu-api': 'opengl',
         'gpu-context': 'android',
         // Must be set before `vo`: both options have UPDATE_VO change flags.
-        'android-colorspace': hdrOut ? 'bt2020-pq' : 'auto',
-        'egl-output-format': hdrOut ? 'rgb10_a2' : 'auto',
+        'android-colorspace': surfacePq ? 'bt2020-pq' : 'auto',
+        'egl-output-format': surfacePq ? 'rgb10_a2' : 'auto',
         // Dolby Vision fast path (libplacebo): tone map DV per-channel in
         // PQ RGB instead of the IPT round trip + gamut 3DLUT. mpv only
         // applies it to PL_COLOR_SYSTEM_DOLBYVISION frames, so HDR10/HLG/
         // HDR10+/SDR rendering is untouched.
-        'dovi-fast-path': (_doviFastUserSet
-                ? (_doviFastPath == 'yes')
-                : (preset?.fastPath ?? true))
+        'dovi-fast-path': (bc != null
+                ? bc.doviFastPath
+                : (_doviFastUserSet
+                    ? (_doviFastPath == 'yes')
+                    : (preset?.fastPath ?? true)))
             ? 'yes'
             : 'no',
-        'dovi-fast-gamut': _doviFastUserSet ? _doviFastGamut : 'off',
+        'dovi-fast-gamut': bc != null
+            ? 'off'
+            : (_doviFastUserSet ? _doviFastGamut : 'off'),
         // vo_gpu P5 LUT shader fast path (L6ba): replaces the per-channel pow()
         // chain (PQ EOTF + gamma2.2) with static 1D LUT lookups.
-        'dovi-lut-fast': (preset?.lutFast ?? false) ? 'yes' : 'no',
+        'dovi-lut-fast': (bc != null ? bc.lutFast : (preset?.lutFast ?? false))
+            ? 'yes'
+            : 'no',
+        'vf': vfValue,
       };
       if (hdrOut) {
         // PQ/BT.2020 target into the 10-bit BT.2020 PQ EGL surface: true HDR10
@@ -418,6 +572,18 @@ class AndroidVideoController extends PlatformVideoController {
         // BT.2390 curve is used by the HDR exposure boost (peak/E -> *E).
         props['tone-mapping'] = 'bt.2390';
         props['tone-mapping-exposure'] = _hdrExposureValue;
+      } else if (pqSdr) {
+        // Same PQ surface as L0-L3. Xiaomi 11 calibration at the same frame:
+        // old SDR target (gamma2.2/bt709/100) mean 55.0 / std 42.9; L3 HDR
+        // (pq/bt2020/500/exposure 7.5) mean 53.9 / std 47.9; PQ with 100 nits
+        // + exposure 1.0 is far too dark (mean 22.8). So match the calibrated
+        // HDR exposure/peak here instead of dimming to 100 nits.
+        props['target-trc'] = 'pq';
+        props['target-prim'] = 'bt.2020';
+        props['target-peak'] = _hdrPeakValue;
+        props['tone-mapping'] = 'bt.2390';
+        props['tone-mapping-mode'] = 'rgb';
+        props['tone-mapping-exposure'] = _hdrExposureValue;
       } else if (sdrTarget) {
         props['target-trc'] = 'gamma2.2';
         props['target-prim'] = 'bt.709';
@@ -425,28 +591,166 @@ class AndroidVideoController extends PlatformVideoController {
         props['tone-mapping-mode'] = 'rgb';
         props['tone-mapping-exposure'] = _sdrExposureValue;
         // Legacy vo_gpu has no LUT tone-mapping path: bt.2390 evaluates a
-        // chain of pow() per pixel at output resolution. Use mobius for the
-        // vo_gpu tiers (L6a/L6b/L6ba/L6c) so the single-pass P5 path stays
-        // within the low-end GPU budget. gpu-next keeps bt.2390.
-        props['tone-mapping'] = preset?.vo == 'gpu' ? 'mobius' : 'bt.2390';
+        // chain of pow() per pixel at output resolution. Use mobius whenever
+        // the effective VO is vo_gpu (SDR and low-end P5/P8 tiers), so the
+        // single-pass path stays within the low-end GPU budget. gpu-next
+        // keeps bt.2390.
+        props['tone-mapping'] = voValue == 'gpu' ? 'mobius' : 'bt.2390';
       } else {
         props['target-trc'] = 'auto';
         props['target-prim'] = 'auto';
         props['target-peak'] = 'auto';
         props['tone-mapping-exposure'] = _sdrExposureValue;
       }
-      await setProperties(props);
+      // A tier switch that only changes dynamic options (output height, DV
+      // fast path, fps cap, target) on the same VO / hwdec / surface /
+      // colourspace does NOT need a `vo=null` teardown. Tearing the VO down
+      // destroys the EGL surface + MediaCodec interop, black-screens until
+      // the next first frame and re-seeks the decoder. Apply the diff in
+      // place instead: `android-surface-size` triggers VOCTRL_EXTERNAL_RESIZE
+      // (window geometry + swapchain resize) while the VO and decoder stay
+      // alive, and dovi-*/target-*/vf are live options (gpu/gpu-next poll
+      // their option cache every frame).
+      final hardKey = '$voValue|$_effectiveHwdec|$surfacePq|$widValue';
+      if (_appliedHardKey == hardKey &&
+          _appliedProps != null &&
+          _appliedPipelineSignature != null) {
+        const hardPropKeys = <String>{
+          'wid',
+          'gpu-api',
+          'gpu-context',
+          'android-colorspace',
+          'egl-output-format',
+        };
+        final changed = <String, String>{};
+        for (final e in props.entries) {
+          if (hardPropKeys.contains(e.key)) continue;
+          if (e.key == 'android-surface-size') continue;
+          if (_appliedProps![e.key] != e.value) changed[e.key] = e.value;
+        }
+        if (_appliedProps!['android-surface-size'] !=
+            androidSurfaceSizeValue) {
+          // Resize last so the new DV/target options are already in effect
+          // for the frame drawn at the new geometry.
+          changed['android-surface-size'] = androidSurfaceSizeValue;
+        }
+        // Same-PQ-surface HDR <-> SDR-brightness switch (L3 -> L5a / back):
+        // ramp peak + exposure in steps (~300ms) so the picture dims/brightens
+        // smoothly instead of jumping, then apply the remaining options and
+        // resize. No pause, no black, decoder stays alive.
+        final oldProps = _appliedProps!;
+        final oldPeak = double.tryParse(oldProps['target-peak'] ?? '');
+        final newPeak = double.tryParse(changed['target-peak'] ?? '');
+        final oldExp =
+            double.tryParse(oldProps['tone-mapping-exposure'] ?? '');
+        final newExp =
+            double.tryParse(changed['tone-mapping-exposure'] ?? '');
+        if (oldProps['target-trc'] == 'pq' &&
+            props['target-trc'] == 'pq' &&
+            oldPeak != null &&
+            newPeak != null &&
+            oldExp != null &&
+            newExp != null &&
+            ((oldPeak - newPeak).abs() >= 1.0 ||
+                (oldExp - newExp).abs() >= 0.01)) {
+          const steps = 6;
+          debugPrint('media_kit: soft ramp peak=$oldPeak->$newPeak '
+              'exposure=$oldExp->$newExp tier=${preset?.tier}');
+          for (var i = 1; i <= steps; i++) {
+            final t = i / steps;
+            final peak = oldPeak + (newPeak - oldPeak) * t;
+            final exp = oldExp + (newExp - oldExp) * t;
+            await setProperty('target-peak', peak.round().toString());
+            await setProperty('tone-mapping-exposure', exp.toStringAsFixed(2));
+            if (i < steps) {
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          }
+          changed.remove('target-peak');
+          changed.remove('tone-mapping-exposure');
+        }
+        if (changed.isNotEmpty) {
+          debugPrint('media_kit: soft reconfigure tier=${preset?.tier} '
+              'changed=${changed.keys.join(',')}');
+          await setProperties(changed);
+        }
+        _appliedProps = props;
+        _appliedPipelineSignature = _pipelineSignature();
+        return;
+      }
+      // Optional pause for hard switches (VO / colour surface / hwdec
+      // rebuild): stop audio+video before tearing the VO down, rebuild, seek
+      // back, then resume together. Soft switches return above and never
+      // pause. No second SurfaceView needed.
+      final hardSw = Stopwatch()..start();
+      int lap() {
+        final v = hardSw.elapsedMilliseconds;
+        hardSw.reset();
+        return v;
+      }
+
+      var pausedForHardSwitch = false;
+      var tPause = 0;
+      if (pauseIfHard && player.state.playing) {
+        pausedForHardSwitch = true;
+        debugPrint('media_kit: hard switch pause tier=${preset?.tier} '
+            'pos=${player.state.position.inMilliseconds}ms');
+        try {
+          await player.pause();
+        } catch (_) {}
+        tPause = lap();
+      }
+      // Only re-send properties that changed since the last applied VO.
+      // Options persist across `vo=null`; re-setting unchanged ones (wid,
+      // gpu-api, android-colorspace, egl-output-format, dovi-*) costs
+      // 200-400ms each while the VO is down on Android (measured Xiaomi 11).
+      const hardPropKeys = <String>{
+        'wid',
+        'gpu-api',
+        'gpu-context',
+        'android-colorspace',
+        'egl-output-format',
+        'android-surface-size',
+      };
+      final prevProps = _appliedProps;
+      final oldSurfacePq = prevProps?['android-colorspace'] == 'bt2020-pq';
+      final preProps = <String, String>{};
+      final hardProps = <String, String>{};
+      for (final e in props.entries) {
+        if (prevProps != null && prevProps[e.key] == e.value) continue;
+        if (hardPropKeys.contains(e.key)) {
+          hardProps[e.key] = e.value;
+        } else if (oldSurfacePq == surfacePq) {
+          // Same surface: dynamic options (dovi-*, target-*, vf) can be
+          // applied on the paused old VO before teardown (setting them after
+          // vo=null blocks 200-400ms each). When the surface changes they must
+          // wait until after vo=null: changing target-trc on the old PQ
+          // surface redraws the paused frame with the wrong transfer (washed
+          // out frame during the pause).
+          preProps[e.key] = e.value;
+        } else {
+          hardProps[e.key] = e.value;
+        }
+      }
+      if (preProps.isNotEmpty) await setProperties(preProps);
+      final tProps = lap();
+      // It is important to re-initialize --vo after --android-surface-size.
+      await setProperty('vo', 'null');
+      final tVoNull = lap();
+      await setProperties(hardProps);
       // Create the VO only after every colour option is in place.
       await setProperty('vo', voValue);
+      final tVo = lap();
       // `hwdec` must be applied *after* the VO exists: the MediaCodec
       // zero-copy interop (`aimagereader`) is registered by the VO, and
       // setting hwdec before that makes FFmpeg fail with
       // "Both surface and native_window are NULL" and stick to software
       // decoding for the whole file.
       await setProperty('hwdec', _effectiveHwdec);
+      final tHwdec = lap();
       // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
       // Not doing so causes error "Could not open codec." & video never gets rendered.
-      if (configuration.vo == 'mediacodec_embed') {
+      if (voValue == 'mediacodec_embed') {
         await setProperty('vid', 'auto');
       }
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
@@ -457,7 +761,24 @@ class AndroidVideoController extends PlatformVideoController {
       if (currentPosition > const Duration(milliseconds: 500)) {
         await player.seek(currentPosition);
       }
+      final tSeek = lap();
+      _appliedProps = props;
+      _appliedHardKey = hardKey;
       _appliedPipelineSignature = _pipelineSignature();
+      if (pausedForHardSwitch) {
+        // Give the paused seek a moment to put its first frame on the new VO
+        // before audio resumes, so sound and picture restart together.
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        final tWait = lap();
+        try {
+          await player.play();
+        } catch (_) {}
+        final tPlay = lap();
+        debugPrint('media_kit: hard switch resume tier=${preset?.tier} '
+            'timing pause=${tPause}ms voNull=${tVoNull}ms props=${tProps}ms '
+            'vo=${tVo}ms hwdec=${tHwdec}ms seek=${tSeek}ms wait=${tWait}ms '
+            'play=${tPlay}ms');
+      }
       _verifyHwdec();
     });
   }
@@ -475,9 +796,11 @@ class AndroidVideoController extends PlatformVideoController {
   /// `hwdec-current` reads "no"/empty. That is not a Y2Y failure; treating it
   /// as one permanently downgraded playback to mediacodec-copy (P010).
   Future<void> _verifyHwdec() async {
+    if (_benchmarkMode) return;
     if (_hwdecOverride != null ||
         _dolbyVisionProfile != 5 ||
         !_yuvTargetSupported ||
+        !_zeroCopyHwdec ||
         _y2yFailed) {
       return;
     }
@@ -541,6 +864,20 @@ class AndroidVideoController extends PlatformVideoController {
   /// Dolby Vision, `5` = IPT-PQ-C2, `8` = HDR10-compatible base layer, ...).
   int? _dolbyVisionProfile;
 
+  /// Content is HEVC Main10 (runtime `video-codec` + `codec-profile`, or the
+  /// pre-open MP4 probe). Used for the P0 decode capability gate.
+  bool _contentIsHevc10 = false;
+
+  /// Source video dimensions (video-params dw/dh) for the 4K capability check.
+  int _sourceW = 0;
+  int _sourceH = 0;
+
+  /// `dv_bl_signal_compatibility_id` from the container probe (-1 = unknown).
+  int _dvCompat = -1;
+
+  /// Content codec name (lowercase, e.g. 'hevc'); empty until known.
+  String _contentCodec = '';
+
   /// Whether Dolby Vision Profile 5 forces software decoding.
   ///
   /// Now that the library ships the `mediacodec_dovi` FFmpeg patch, Profile 5
@@ -573,8 +910,15 @@ class AndroidVideoController extends PlatformVideoController {
 
   String get _currentTier {
     final st = _tierState;
-    if (st == null) return 'L5a';
-    return st.tierForContent(dvProfile: _dolbyVisionProfile);
+    if (st == null) return 'L6b';
+    return st.tierForContent(
+      dvProfile: _dolbyVisionProfile,
+      hdr: _sourceIsHdr,
+      hevc10: _contentIsHevc10,
+      width: _sourceW,
+      height: _sourceH,
+      highFps: _highFps,
+    );
   }
 
   TierPreset get _currentPreset => presetForTier(_currentTier);
@@ -588,7 +932,16 @@ class AndroidVideoController extends PlatformVideoController {
   /// The `--vo` currently in effect (accounts for the Dolby Vision switch
   /// and the explicit runtime override).
   String get effectiveVo {
+    if (_benchmarkMode) return _benchConfig!.vo;
     if (_voOverride != null) return _voOverride!;
+    if (_isSdrContent) {
+      // SDR is tier-independent and follows upstream: direct SurfaceView
+      // (mediacodec_embed) when available, otherwise the upstream vo_gpu path
+      // (hardware zero-copy / copy / software decode).
+      if (_useSdrEmbedVo) return 'mediacodec_embed';
+      return 'gpu';
+    }
+    if (_embedRoute) return 'mediacodec_embed';
     if (_dolbyVisionSoftware) return 'gpu-next';
     if (_tierState != null) return _currentPreset.vo;
     return configuration.vo!;
@@ -601,6 +954,48 @@ class AndroidVideoController extends PlatformVideoController {
   /// v0.4.0), not by the Y2Y AImageReader path (copy flashed too). Kept for
   /// diagnostics only.
   bool _highFps = false;
+
+  /// Source container fps (from `container-fps`) and the video filter string
+  /// currently applied. Low-end tiers (L6*/L7) cap high-frame-rate HDR/DV
+  /// sources to 24fps via `vf=fpscap=24` (mpv built-in filter that drops
+  /// frames without touching pixels / zero-copy Y2Y frames; libavfilter's
+  /// `fps` cannot be used here because the lavfi bridge rejects the Y2Y
+  /// hardware frame format).
+  double _sourceFps = 0;
+  String _pixelFormatFilter = '';
+  String _appliedVf = '';
+
+  bool get _wantFpsCap =>
+      !_benchmarkMode &&
+      !_isSdrContent &&
+      !_embedRoute &&
+      _tierState != null &&
+      _currentPreset.capFps &&
+      _sourceFps > 30.0;
+
+  String get _effectiveVf {
+    final parts = <String>[];
+    if (_pixelFormatFilter.isNotEmpty) parts.add(_pixelFormatFilter);
+    // Benchmark controllers always measure raw render headroom: capFps is
+    // intentionally not applied (a 24fps cap would hide spare capacity).
+    if (_benchmarkMode) return parts.join(',');
+    if (_wantFpsCap) parts.add('fpscap=24');
+    return parts.join(',');
+  }
+
+  Future<void> _applyFpsCap() async {
+    final vf = _effectiveVf;
+    if (vf == _appliedVf) return;
+    final attached = wid.value;
+    if (attached == null || attached == 0) return;
+    await lock.synchronized(() async {
+      _appliedVf = vf;
+      await setProperty('vf', vf);
+    });
+    debugPrint(
+      'media_kit: fps cap vf="$vf" srcFps=$_sourceFps tier=$_currentTier',
+    );
+  }
 
   /// [StreamSubscription] for listening to track changes.
   StreamSubscription<Tracks>? tracksSubscription;
@@ -624,35 +1019,111 @@ class AndroidVideoController extends PlatformVideoController {
     } catch (_) {
       profile = null;
     }
-    bool highFps = false;
+    double fps = 0;
     try {
       final value = await platform.getProperty(
         'container-fps',
         waitForInitialization: false,
       );
-      final fps = double.tryParse(value.trim());
-      highFps = fps != null && fps > 40.0;
+      fps = double.tryParse(value.trim()) ?? 0;
     } catch (_) {
-      highFps = false;
+      fps = 0;
     }
+    _sourceFps = fps;
+    // P0/P2: content codec + profile (e.g. "hevc" / "Main 10") for the
+    // HEVC Main10 gate and DV classification.
+    var contentChanged = false;
+    try {
+      final codec = (await platform.getProperty(
+        'video-codec',
+        waitForInitialization: false,
+      ))
+          .trim()
+          .toLowerCase();
+      final cprof = (await platform.getProperty(
+        'current-tracks/video/codec-profile',
+        waitForInitialization: false,
+      ))
+          .trim()
+          .toLowerCase();
+      if (codec.isNotEmpty) {
+        final dv = profile ?? _dolbyVisionProfile ?? 0;
+        final hevc = codec.contains('hevc') ||
+            codec.contains('h265') ||
+            codec.contains('h.265');
+        final is10 = hevc &&
+            (cprof.contains('10') || dv == 5 || dv == 8 || dv == 7 || dv == 4);
+        if (codec != _contentCodec) {
+          _contentCodec = codec;
+          contentChanged = true;
+        }
+        if (is10 != _contentIsHevc10) {
+          _contentIsHevc10 = is10;
+          contentChanged = true;
+        }
+      }
+    } catch (_) {}
+    if (_sourceW == 0 || _sourceH == 0) {
+      // Fallback for containers the MP4 probe cannot parse (MKV/TS) or when
+      // the embed VO does not expose video-params: read the track's demux size.
+      try {
+        final dw = int.tryParse((await platform.getProperty(
+                  'current-tracks/video/demux-w',
+                  waitForInitialization: false,
+                ))
+                    .trim()) ??
+            0;
+        final dh = int.tryParse((await platform.getProperty(
+                  'current-tracks/video/demux-h',
+                  waitForInitialization: false,
+                ))
+                    .trim()) ??
+            0;
+        if (dw > 0 && dh > 0) {
+          _sourceW = dw;
+          _sourceH = dh;
+          contentChanged = true;
+        }
+      } catch (_) {}
+    }
+    final highFps = fps > 40.0;
     if (profile == null && _dolbyVisionProfile != null) {
       // Dolby Vision profile property not parsed yet (empty right after
       // open): keep the pre-open probe hint instead of flapping to unknown.
+      if (contentChanged) _maybeRebuildForContent();
+      await _applyFpsCap();
       return;
     }
     if (profile == _dolbyVisionProfile) {
-      // fps is diagnostic only: it does not change the render pipeline, so
-      // never rebuild the VO just because it was learned.
+      // High-frame content (>30fps) uses the high-frame tier (p5_60 / hdr_60 /
+      // p8_60) and, on capped tiers, vf=fps=24.
       if (highFps != _highFps) {
         _highFps = highFps;
+        contentChanged = true;
+        debugPrint(
+          'media_kit: source fps=$fps highFps=$highFps tier=$_currentTier',
+        );
         await _publishTierProps();
       }
+      if (contentChanged) _maybeRebuildForContent();
+      await _applyFpsCap();
       return;
     }
     _dolbyVisionProfile = profile;
     _highFps = highFps;
     await _publishTierProps();
     await applyDolbyVisionProfile();
+    await _applyFpsCap();
+  }
+
+  /// Rebuilds the VO when content metadata (codec / HEVC 10-bit / size / DV
+  /// compatibility) changed the effective pipeline (e.g. the P0 gate or the
+  /// P2 embed route flipped).
+  void _maybeRebuildForContent() {
+    if (wid.value == null || wid.value == 0) return;
+    if (_pipelineSignature() != _appliedPipelineSignature) {
+      _scheduleVoRebuild();
+    }
   }
 
   /// Keeps the renderer on the zero-copy MediaCodec hardware path for Dolby
@@ -695,44 +1166,92 @@ class AndroidVideoController extends PlatformVideoController {
             _sourceIsHdr);
     final hdrOut = wantHdr && hdrAvailable;
     final sdrTarget = _colorOverride == 'sdr' ||
+        (_colorOverride == null && _isSdrContent) ||
         (preset != null &&
             (preset.forceSdr || preset.hdrOutput) &&
             !hdrOut) ||
         (wantHdr && !hdrAvailable);
+    final sdr = _isSdrContent;
+    final pqSdr = _pqSdrActive;
+    // Embed route (non-P5 HDR -> mediacodec_embed): tier/preset fields do not
+    // affect the pipeline at all, so a tier switch (e.g. high-frame class
+    // after container-fps is read) must not tear the embed VO down.
+    final embed = _embedRoute;
     return [
       effectiveVo,
       _effectiveHwdec,
-      preset?.tier ?? '',
-      preset?.outputMode ?? '',
-      preset?.fastPath ?? false,
-      preset?.lutFast ?? false,
-      hdrOut,
-      sdrTarget,
-      _colorOverride ?? '',
-      _effectiveOutputMode,
-      _doviFastUserSet ? _doviFastPath : (preset?.fastPath ?? true),
-      _doviFastUserSet ? _doviFastGamut : 'off',
-      preset?.lutFast ?? false,
+      embed ? 'EMBED' : (sdr ? 'SDR' : (preset?.tier ?? '')),
+      (embed || sdr) ? 'auto' : (preset?.outputMode ?? ''),
+      (embed || sdr) ? false : (preset?.fastPath ?? false),
+      (embed || sdr) ? false : (preset?.lutFast ?? false),
+      embed ? false : hdrOut,
+      embed ? false : sdrTarget,
+      embed ? false : pqSdr,
+      embed ? '' : (_colorOverride ?? ''),
+      embed ? 'auto' : _effectiveOutputMode,
+      embed
+          ? false
+          : (_doviFastUserSet
+              ? _doviFastPath
+              : (sdr ? false : (preset?.fastPath ?? true))),
+      embed ? 'off' : (_doviFastUserSet ? _doviFastGamut : 'off'),
       _dolbyVisionProfile == 5,
+      embed ? '' : _effectiveVf,
     ].join('|');
   }
 
   String? _appliedPipelineSignature;
+
+  /// Snapshot of the last hard-applied VO (props + hard key: vo / hwdec /
+  /// hdrOut / sdrTarget / wid). A same-key pipeline change (tier resolution,
+  /// DV fast path, fps cap) is applied in place by [widListener] instead of
+  /// `vo=null` teardown, which would black-screen and restart the decoder.
+  Map<String, String>? _appliedProps;
+  String? _appliedHardKey;
 
   /// Best-effort pre-open hint from a fast container probe (main.dart):
   /// whether the file is HDR / Dolby Vision and its DV profile. Lets the
   /// first VO be created with the HDR target + P5 hwdec already, so opening a
   /// P5 / HDR file no longer tears the VO down and restarts MediaCodec once
   /// the real metadata arrives. Runtime detection stays authoritative.
-  Future<void> setHdrHint(bool hdr, int dvProfile) async {
+  Future<void> setHdrHint(
+    bool hdr,
+    int dvProfile, {
+    bool hevc10 = false,
+    int dvCompat = -1,
+    int width = 0,
+    int height = 0,
+  }) async {
     var changed = false;
-    if (hdr && !_sourceIsHdr) {
-      _sourceIsHdr = true;
+    if (hdr != _sourceIsHdr) {
+      _sourceIsHdr = hdr;
       changed = true;
     }
-    if (dvProfile > 0 && _dolbyVisionProfile != dvProfile) {
+    if ((_dolbyVisionProfile ?? 0) != dvProfile) {
       _dolbyVisionProfile = dvProfile;
       changed = true;
+    }
+    if (dvCompat != _dvCompat) {
+      _dvCompat = dvCompat;
+      changed = true;
+    }
+    if (hevc10 != _contentIsHevc10) {
+      _contentIsHevc10 = hevc10;
+      changed = true;
+    }
+    if (width > 0 && width != _sourceW) {
+      _sourceW = width;
+      changed = true;
+    }
+    if (height > 0 && height != _sourceH) {
+      _sourceH = height;
+      changed = true;
+    }
+    if (changed) {
+      // The pre-open hint fixes the DV profile before refreshDolbyVision() runs;
+      // that function then sees profile == _dolbyVisionProfile and skips its
+      // publish, leaving user-data/tier at the SDR tier from controller create.
+      await _publishTierProps();
     }
     if (changed && wid.value != null && wid.value != 0) {
       await widListener();
@@ -766,6 +1285,7 @@ class AndroidVideoController extends PlatformVideoController {
     }
     _voOverride = next;
     debugPrint('media_kit: vo override=${next ?? 'auto'}');
+    await _publishTierProps();
     final attached = wid.value;
     if (attached != null && attached != 0) {
       // widListener tears down the VO, re-applies the new one on the same
@@ -783,6 +1303,7 @@ class AndroidVideoController extends PlatformVideoController {
       _y2yFailed = false;
     }
     debugPrint('media_kit: hwdec mode=${next ?? 'auto'}');
+    await _publishTierProps();
     final attached = wid.value;
     if (attached == null || attached == 0) {
       return;
@@ -824,8 +1345,11 @@ class AndroidVideoController extends PlatformVideoController {
     } else if (m == 'p010') {
       vf = 'format=p010le';
     }
-    debugPrint('media_kit: pixel format=$m vf=$vf');
-    await setProperty('vf', vf);
+    _pixelFormatFilter = vf;
+    final effective = _effectiveVf;
+    _appliedVf = effective;
+    debugPrint('media_kit: pixel format=$m vf=$effective');
+    await setProperty('vf', effective);
   }
 
   /// Overrides the target colour space of output:
@@ -842,6 +1366,7 @@ class AndroidVideoController extends PlatformVideoController {
     final m = mode.isEmpty ? 'auto' : mode;
     _colorOverride = m == 'auto' ? null : m;
     debugPrint('media_kit: target colorspace=$m');
+    await _publishTierProps();
     if (wid.value != null && wid.value != 0) {
       await widListener();
     }
@@ -872,6 +1397,7 @@ class AndroidVideoController extends PlatformVideoController {
     if (hdr != _sourceIsHdr) {
       _sourceIsHdr = hdr;
       debugPrint('media_kit: source gamma=$gamma hdr=$hdr');
+      await _publishTierProps();
       _scheduleVoRebuild();
     }
   }
@@ -933,6 +1459,11 @@ class AndroidVideoController extends PlatformVideoController {
           }
 
           final isZero = width == 0 || height == 0;
+          if (!isZero && (width != _sourceW || height != _sourceH)) {
+            _sourceW = width;
+            _sourceH = height;
+            _maybeRebuildForContent();
+          }
           final isSame = width == rect.value?.width.toInt() &&
               height == rect.value?.height.toInt();
           if (isZero || isSame) {
@@ -1003,15 +1534,20 @@ class AndroidVideoController extends PlatformVideoController {
   // Auto tier: profile + synthetic benchmark -> score -> per-content tier.
   // ---------------------------------------------------------------------
 
+  /// Loads device profile + HEVC 10-bit decode probe (P0), shared with
+  /// [ensureTierReady] so first-launch init and controllers agree on the
+  /// cacheKey. The probe result overrides the legacy `hevcMain10` claim;
+  /// `unknown` (timeout / missing asset) falls back to the legacy claim.
+  Future<TierProfile> _loadProfile({bool forceProbe = false}) async {
+    final prof = await loadDeviceTierProfile(forceProbe: forceProbe);
+    final profMap = prof.toJson();
+    profMap['lowEndGpu'] = _lowEndGpu;
+    return TierProfile.fromJson(profMap);
+  }
+
   Future<void> _initAutoTier() async {
     try {
-      String profRaw = '{}';
-      try {
-        profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
-      } catch (_) {}
-      final profMap = (jsonDecode('$profRaw') as Map).cast<String, dynamic>();
-      profMap['lowEndGpu'] = _lowEndGpu;
-      final prof = TierProfile.fromJson(profMap);
+      final prof = await _loadProfile();
       TierState? cached;
       try {
         final raw = await _channel.invokeMethod('Utils.LoadTierState') ?? '';
@@ -1022,9 +1558,12 @@ class AndroidVideoController extends PlatformVideoController {
       if (cached != null && cached.cacheKey == prof.cacheKey) {
         _tierState = cached;
         _tierOverride = cached.override;
-        debugPrint('media_kit: tier cache hit: ${cached.summary()}');
+        debugPrint(
+          'media_kit: tier cache hit${cached.bench.hasReal ? '' : ' (synthetic fallback)'}: '
+          '${cached.summary()}',
+        );
       } else {
-        await _runBenchmarkInternal();
+        await _runBenchmarkInternal(profile: prof);
       }
       await _publishTierProps();
     } catch (e) {
@@ -1032,27 +1571,71 @@ class AndroidVideoController extends PlatformVideoController {
     }
   }
 
-  Future<void> _runBenchmarkInternal() async {
-    String profRaw = '{}';
-    try {
-      profRaw = await _channel.invokeMethod('Utils.DeviceProfile') ?? '{}';
-    } catch (_) {}
-    final profMap = (jsonDecode('$profRaw') as Map).cast<String, dynamic>();
-    profMap['lowEndGpu'] = _lowEndGpu;
-    final prof = TierProfile.fromJson(profMap);
-    String benchRaw = '{}';
-    try {
-      benchRaw = await _channel.invokeMethod('Utils.BenchmarkDevice') ?? '{}';
-    } catch (e) {
-      debugPrint('media_kit: benchmark failed: $e');
+  Future<void> _runBenchmarkInternal({
+    TierProfile? profile,
+    bool forceProbe = false,
+    bool useReal = false,
+  }) async {
+    final prof = profile ?? await _loadProfile(forceProbe: forceProbe);
+    final voAttached = wid.value != null && wid.value != 0;
+    Map<String, dynamic> benchMap = <String, dynamic>{};
+    if (useReal && voAttached) {
+      // Creating another EGL context for the synthetic GL benchmark while the
+      // live VO already owns one deadlocks on some drivers (Adreno 660 hung in
+      // eglInitialize). Keep the previous synthetic numbers (L0-L3 thresholds /
+      // copy bandwidth) and only re-measure the real render benchmark.
+      final prev = _tierState?.bench;
+      if (prev != null) {
+        benchMap = prev.toJson();
+        // Drop every previous real measurement so a rerun cannot keep stale
+        // P5/HDR numbers when the benchmark flow decides not to re-measure a
+        // family (e.g. HDR direct already passes).
+        for (final k in const <String>[
+          'real',
+          'realHdr',
+          'realHdr50',
+          'realP5',
+          'realP5Hdr',
+          'realP5Hdr50',
+          'realP5Gn',
+          'realP5Gn50',
+          'realHdrTried',
+          'realHdr50Tried',
+          'realP5Tried',
+          'realP5HdrTried',
+          'realP5Hdr50Tried',
+          'realP5GnTried',
+          'realP5Gn50Tried',
+        ]) {
+          benchMap.remove(k);
+        }
+      }
+      debugPrint('media_kit: rerun keeps synthetic bench (VO attached)');
+    } else {
+      try {
+        final benchRaw =
+            await _channel.invokeMethod('Utils.BenchmarkDevice') ?? '{}';
+        final parsed = jsonDecode('$benchRaw');
+        if (parsed is Map) {
+          benchMap = parsed.cast<String, dynamic>();
+        }
+      } catch (e) {
+        debugPrint('media_kit: benchmark failed: $e');
+      }
     }
-    final bench = TierBench.fromJson(
-      (jsonDecode('$benchRaw') as Map).cast<String, dynamic>(),
-    );
+    if (useReal && !_benchmarkMode) {
+      try {
+        await runAllRealBenchmarks(prof, benchMap);
+      } catch (e) {
+        debugPrint('media_kit: real benchmark failed: $e');
+      }
+    }
+    final bench = TierBench.fromJson(benchMap);
     final st = buildTierState(prof, bench, override: _tierOverride);
     _tierState = st;
     debugPrint(
       'media_kit: tier bench fast=${bench.fast} full=${bench.full} '
+      'real=${bench.real} '
       'nv12Up=${bench.nv12UploadFps4k} p010Up=${bench.p010UploadFps4k} '
       'err=${bench.error}',
     );
@@ -1074,11 +1657,26 @@ class AndroidVideoController extends PlatformVideoController {
     final st = _tierState;
     if (st == null) return;
     try {
-      await setProperty('user-data/tier', _currentTier);
       await setProperty(
-        'user-data/tier-score',
-        st.scores.total.toStringAsFixed(0),
+        'user-data/tier',
+        _isSdrContent ? 'SDR' : (_embedRoute ? 'EMBED' : _currentTier),
       );
+    } catch (_) {}
+  }
+
+  /// Shows/hides the native SurfaceView hosting this player's output right
+  /// away (without disposing the platform view). Used when closing the player
+  /// page: hybrid-composition platform views sit above Flutter's UI and are
+  /// not transformed by route transitions, so hiding the surface prevents the
+  /// video from lingering above the previous page while the route pops.
+  Future<void> setSurfaceVisible(bool visible) async {
+    final h = handle;
+    if (h == null) return;
+    try {
+      await _channel.invokeMethod('VideoOutputManager.SetSurfaceVisible', {
+        'handle': h.toString(),
+        'visible': visible,
+      });
     } catch (_) {}
   }
 
@@ -1089,33 +1687,39 @@ class AndroidVideoController extends PlatformVideoController {
       return jsonEncode(<String, dynamic>{'ready': false});
     }
     final preset = _currentPreset;
+    final sdr = _isSdrContent;
+    final embed = _embedRoute;
     return jsonEncode(<String, dynamic>{
       'ready': true,
-      'tier': _currentTier,
+      'tier': sdr ? 'SDR' : (embed ? 'EMBED' : _currentTier),
+      'route': sdr ? 'sdr' : (embed ? 'embed' : 'tier'),
       'summary': st.summary(),
       'tiers': st.tiers,
       'override': st.override,
-      'scores': st.scores.toJson(),
       'bench': st.bench.toJson(),
       'profile': st.profile.toJson(),
       'preset': <String, dynamic>{
-        'vo': preset.vo,
-        'output': preset.outputMode,
-        'fastPath': preset.fastPath,
-        'forceSdr': preset.forceSdr,
+        'vo': sdr ? effectiveVo : (embed ? 'mediacodec_embed' : preset.vo),
+        'output': _effectiveOutputMode,
+        'fastPath': sdr ? false : preset.fastPath,
+        'forceSdr': sdr ? true : preset.forceSdr,
         'p5Copy': preset.p5Copy,
-        'hdrOutput': preset.hdrOutput,
-        'lutFast': preset.lutFast,
+        'hdrOutput': sdr ? false : preset.hdrOutput,
+        'lutFast': sdr ? false : preset.lutFast,
+        'swDecode': sdr ? false : preset.swDecode,
+        'capFps': sdr ? false : preset.capFps,
+        'pqSdr': sdr ? false : preset.pqSdr,
       },
+      'vf': _effectiveVf,
       'hwdec': _effectiveHwdec,
       'vo': effectiveVo,
+      'zeroCopy': _zeroCopyHwdec,
     });
   }
 
   /// Manual tier override ('auto' restores automatic selection).
   Future<void> setTierOverride(String tier) async {
-    final next =
-        (tier == 'auto' || !kTierLadder.contains(tier)) ? 'auto' : tier;
+    final next = normalizeTierOverride(tier);
     _tierOverride = next;
     final st = _tierState;
     if (st != null) {
@@ -1123,25 +1727,33 @@ class AndroidVideoController extends PlatformVideoController {
       await _saveTierState();
       await _publishTierProps();
       debugPrint('media_kit: tier override=$next -> ${_currentTier}');
-      if (wid.value != null && wid.value != 0) {
-        await widListener();
+      // Tiers only affect HDR/DV; SDR playback ignores tier changes.
+      if (!_isSdrContent && wid.value != null && wid.value != 0) {
+        await widListener(pauseIfHard: true);
       }
     }
   }
 
   /// Re-runs the device benchmark and recomputes all tiers.
   Future<void> rerunBenchmark() async {
-    await _runBenchmarkInternal();
+    resetRealRenderBenchmarkCancel();
+    await _runBenchmarkInternal(forceProbe: true, useReal: true);
     await _publishTierProps();
-    if (wid.value != null && wid.value != 0) {
-      await widListener();
+    // Tiers only affect HDR/DV; SDR playback ignores tier changes.
+    if (!_isSdrContent && wid.value != null && wid.value != 0) {
+      await widListener(pauseIfHard: true);
     }
   }
 
   Future<void> _tierTick() async {
     if (_tierTickBusy) return;
+    if (_benchmarkMode) return;
+    // Tiers only affect HDR/DV: SDR follows upstream and never downgrades.
+    if (_isSdrContent) return;
+    // Non-P5 HDR routed to embed has no tier to downgrade.
+    if (_embedRoute) return;
     final st = _tierState;
-    if (st == null || st.override != 'auto' || _tierDowngrades >= 4) return;
+    if (st == null || st.override != 'auto' || _tierDowngrades >= 6) return;
     if (wid.value == null || wid.value == 0) return;
     if (!player.state.playing) {
       _tierBadWindows = 0;
@@ -1191,7 +1803,10 @@ class AndroidVideoController extends PlatformVideoController {
       final dVd = _lastVd > 0 ? vd - _lastVd : 0.0;
       _lastFd = fd;
       _lastVd = vd;
-      final slow = cfps > 1 && vfps > 0 && vfps < cfps * 0.9;
+      // L6*/L7 intentionally cap high-frame-rate HDR/DV to 24fps; compare
+      // vfps against the capped target instead of the source container fps.
+      final targetFps = _wantFpsCap ? math.min(cfps, 24.0) : cfps;
+      final slow = cfps > 1 && vfps > 0 && vfps < targetFps * 0.9;
       final bad = dFd >= 2 || dVd >= 2 || slow;
       if (bad) {
         _tierBadWindows++;
@@ -1209,19 +1824,25 @@ class AndroidVideoController extends PlatformVideoController {
   }
 
   Future<void> _downgradeTier() async {
+    if (_isSdrContent || _embedRoute) return;
     final st = _tierState;
     if (st == null) return;
     final dv = _dolbyVisionProfile;
-    final key = dv == 5 ? 'p5' : (dv == 8 ? 'p8' : 'sdr');
+    final high = _highFps;
+    // P1: HDR10/HLG use their own `hdr` key (no longer shared with sdr);
+    // P5/P8 keep their own keys. `sdr` downgrades no longer touch hdr/p8.
+    // High-frame content (>30fps) downgrades only its high-frame tier
+    // (p5_60 / p8_60 / hdr_60) so the low-frame tier stays intact.
+    final key = (dv == 5 || _isDvNoCompat)
+        ? (high ? 'p5_60' : 'p5_30')
+        : (dv == 8
+            ? (high ? 'p8_60' : 'p8')
+            : (_sourceIsHdr ? (high ? 'hdr_60' : 'hdr') : 'sdr'));
     final cur = st.tiers[key] ?? st.tiers['sdr'] ?? 'L7';
     final next = nextLowerTier(cur);
     if (next == cur) return;
     final tiers = Map<String, String>.from(st.tiers);
     tiers[key] = next;
-    if (key == 'sdr') {
-      tiers['hdr'] = next;
-      tiers['p8'] = next;
-    }
     _tierState = st.copyWith(tiers: tiers);
     _tierDowngrades++;
     debugPrint(
@@ -1234,7 +1855,7 @@ class AndroidVideoController extends PlatformVideoController {
     _lastFd = 0;
     _lastVd = 0;
     if (wid.value != null && wid.value != 0) {
-      await widListener();
+      await widListener(pauseIfHard: true);
     }
   }
 
@@ -1243,6 +1864,14 @@ class AndroidVideoController extends PlatformVideoController {
     Player player,
     VideoControllerConfiguration configuration,
   ) async {
+    bool supportsAImageReader = false;
+    try {
+      supportsAImageReader =
+          await _channel.invokeMethod('Utils.SupportsAImageReader') ?? false;
+    } catch (_) {
+      supportsAImageReader = false;
+    }
+
     Future<String> getDefaultHwdec() async {
       // Enforce software rendering in emulators.
       bool hw = configuration.enableHardwareAcceleration;
@@ -1256,7 +1885,14 @@ class AndroidVideoController extends PlatformVideoController {
       // GPU through AImageReader -> GLES external texture, so HDR10/HLG tone
       // mapping stays fully on the GPU. `mediacodec-copy` is the fallback for
       // devices whose EGL cannot import the hardware buffers.
-      return hw ? 'mediacodec,mediacodec-copy' : 'no';
+      //
+      // Android 7.x/8.x (API < 28) cannot load the aimagereader hwdec at all,
+      // so skip the doomed `mediacodec` attempt and go straight to
+      // `mediacodec-copy` (hardware decoder, byte-buffer output).
+      if (!hw) return 'no';
+      return supportsAImageReader
+          ? 'mediacodec,mediacodec-copy'
+          : 'mediacodec-copy';
     }
 
     // Update [configuration] to have default values.
@@ -1311,11 +1947,18 @@ class AndroidVideoController extends PlatformVideoController {
     } catch (_) {
       controller._yuvTargetSupported = false;
     }
+    // aimagereader only needs API >= 28 (AImageReader_newWithUsage); the
+    // Y2Y sampler (GL_EXT_YUV_target) is an extra requirement for P5 only.
+    controller._zeroCopyHwdec = supportsAImageReader;
+    debugPrint(
+      'media_kit: zero-copy MediaCodec hwdec (AImageReader, API>=28): '
+      '${controller._zeroCopyHwdec} (gles=${controller._yuvTargetSupported})',
+    );
     // Probe the GPU model to tier low-end devices into the SDR render path.
     try {
       final renderer =
           await _channel.invokeMethod('Utils.GetGlRenderer') ?? '';
-      controller._lowEndGpu = _isLowEndGpu('$renderer');
+      controller._lowEndGpu = isLowEndGpuRenderer('$renderer');
     } catch (_) {
       controller._lowEndGpu = false;
     }
@@ -1326,8 +1969,11 @@ class AndroidVideoController extends PlatformVideoController {
     debugPrint('media_kit: low-end GPU: ${controller._lowEndGpu}');
 
     // Auto tier: load cached profile/benchmark or run it once, then pick
-    // per-content tiers (SDR / HDR / P8 / P5).
-    await controller._initAutoTier();
+    // per-content tiers (SDR / HDR / P8 / P5). Benchmark controllers (P3) run
+    // a fixed pipeline and never touch the tier state.
+    if (!configuration.benchmark) {
+      await controller._initAutoTier();
+    }
 
     // Register [_dispose] for execution upon [Player.dispose].
     player.platform?.release.add(controller._dispose);
@@ -1335,12 +1981,23 @@ class AndroidVideoController extends PlatformVideoController {
     // Store the [VideoController] in the [_controllers].
     _controllers[handle] = controller;
 
-    await _channel.invokeMethod(
-      'VideoOutputManager.Create',
-      {
-        'handle': handle.toString(),
-      },
-    );
+    if (configuration.benchmark) {
+      await _channel.invokeMethod(
+        'VideoOutputManager.CreateOffscreen',
+        {
+          'handle': handle.toString(),
+          'width': '1280',
+          'height': '720',
+        },
+      );
+    } else {
+      await _channel.invokeMethod(
+        'VideoOutputManager.Create',
+        {
+          'handle': handle.toString(),
+        },
+      );
+    }
 
     await controller.setProperties(
       {
@@ -1349,9 +2006,8 @@ class AndroidVideoController extends PlatformVideoController {
         // 把 Y2Y 能力检测结果写进 mpv 属性，这样会出现在导出的日志里（Set property 行）。
         'user-data/y2y-support': controller._yuvTargetSupported ? '1' : '0',
         'user-data/low-end-gpu': controller._lowEndGpu ? '1' : '0',
-        'user-data/tier': controller._currentTier,
-        'user-data/tier-score':
-            controller._tierState?.scores.total.toStringAsFixed(0) ?? '-',
+        'user-data/tier':
+            controller._isSdrContent ? 'SDR' : controller._currentTier,
         'vo': 'null',
         'vid': 'auto',
         'opengl-es': 'yes',

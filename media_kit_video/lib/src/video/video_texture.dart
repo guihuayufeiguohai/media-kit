@@ -4,6 +4,7 @@
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/rendering.dart';
@@ -583,13 +584,43 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                         // first decoded frames stretch to
                                         // fill the screen until video-params
                                         // arrived and the layout snapped back.
-                                        final layoutRect = rect ??
+                                        var layoutRect = rect ??
                                             Rect.fromLTWH(
                                               0,
                                               0,
                                               mqSize.width * dpr,
                                               mqSize.width * dpr * 9 / 16,
                                             );
+                                        if (isPlatformView) {
+                                          // The Android SurfaceView punch-
+                                          // through (window transparent region)
+                                          // is computed from the native view's
+                                          // untransformed bounds. A 4K video
+                                          // laid out at 3840x2160 device px
+                                          // extends past the screen, so on some
+                                          // Android 10 devices (vivo) the area
+                                          // below the video becomes transparent
+                                          // and the previous route shows through.
+                                          // Cap the native view to the screen
+                                          // size; FittedBox scales the picture
+                                          // to the same displayed size either
+                                          // way.
+                                          final maxW = mqSize.width * dpr;
+                                          final maxH = mqSize.height * dpr;
+                                          if (layoutRect.width > maxW ||
+                                              layoutRect.height > maxH) {
+                                            final s = math.min(
+                                              maxW / layoutRect.width,
+                                              maxH / layoutRect.height,
+                                            );
+                                            layoutRect = Rect.fromLTWH(
+                                              0,
+                                              0,
+                                              layoutRect.width * s,
+                                              layoutRect.height * s,
+                                            );
+                                          }
+                                        }
                                         if ((id != null || isPlatformView) &&
                                             (rect != null || isPlatformView) &&
                                             (isPlatformView || _visible)) {

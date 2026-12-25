@@ -36,6 +36,26 @@ public class VideoOutputManager {
         }
     }
 
+    public void createOffscreen(long handle, int width, int height, TextureUpdateCallback textureUpdateCallback) {
+        synchronized (lock) {
+            Log.i(TAG, String.format(Locale.ENGLISH, "VideoOutputManager.createOffscreen: %d %dx%d", handle, width, height));
+            if (!videoOutputs.containsKey(handle)) {
+                final VideoOutput videoOutput = new VideoOutput(textureRegistryReference, textureUpdateCallback, true);
+                videoOutputs.put(handle, videoOutput);
+            }
+            Objects.requireNonNull(videoOutputs.get(handle)).useOffscreen(width, height);
+        }
+    }
+
+    public void setOffscreenSize(long handle, int width, int height) {
+        synchronized (lock) {
+            Log.i(TAG, String.format(Locale.ENGLISH, "VideoOutputManager.setOffscreenSize: %d %dx%d", handle, width, height));
+            if (videoOutputs.containsKey(handle)) {
+                Objects.requireNonNull(videoOutputs.get(handle)).useOffscreen(width, height);
+            }
+        }
+    }
+
     public void dispose(long handle) {
         synchronized (lock) {
             Log.i(TAG, String.format(Locale.ENGLISH, "com.alexmercerind.media_kit_video.VideoOutputManager.dispose: %d", handle));

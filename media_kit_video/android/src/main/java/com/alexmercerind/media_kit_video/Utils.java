@@ -19,14 +19,20 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.hardware.display.DisplayManager;
+import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
+import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.util.DisplayMetrics;
 import android.view.Display;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
 import io.flutter.Log;
@@ -34,6 +40,7 @@ import io.flutter.Log;
 
 public abstract class Utils {
     private static final String TAG = "Utils";
+
 
     public static boolean isEmulator() {
         try {
@@ -68,6 +75,19 @@ public abstract class Utils {
      */
     public static boolean supportsYuvTarget() {
         return queryGl().contains("GL_EXT_YUV_target");
+    }
+
+    /**
+     * Whether mpv's MediaCodec zero-copy interop (hwdec=mediacodec, the
+     * `aimagereader` hwdec) can load on this device. It resolves
+     * AImageReader_newWithUsage (API 28) plus AImage_getHardwareBuffer,
+     * AHardwareBuffer_describe and ANativeWindow_toSurface (API 26); on
+     * Android 7.x/8.x those symbols do not exist in libmediandk/libandroid,
+     * so the hwdec fails with "Could not resolve symbol" and mpv falls back
+     * to byte-buffer copy (or software decoding for Dolby Vision P5).
+     */
+    public static boolean supportsAImageReader() {
+        return Build.VERSION.SDK_INT >= 28;
     }
 
     /**
@@ -217,7 +237,10 @@ public abstract class Utils {
                 o.put("appVersionCode", 0);
             }
 
-            boolean hevcMain10 = false, surface = false, p010 = false, nv12 = false, dvDecoder = false;
+            // 备注：原生杜比直出 L-1（mediacodec_embed / ANativeWindow 直通，需 video/dolby-vision 硬解）
+            // 暂无验证设备，已暂缓；不扫描/不上报杜比解码器探测，也不参与档位决策，不影响性能。
+            // 未来接入时再在此恢复 MediaCodecList 的 video/dolby-vision 能力探测。
+            boolean hevcHw = false, hevcMain10 = false, surface = false, p010 = false, nv12 = false;
             try {
                 MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
                 for (MediaCodecInfo ci : list.getCodecInfos()) {
@@ -226,10 +249,10 @@ public abstract class Utils {
                             ? ci.isHardwareAccelerated()
                             : !ci.getName().startsWith("OMX.google.") && !ci.getName().startsWith("c2.android.");
                     for (String mime : ci.getSupportedTypes()) {
-                        if (mime.equalsIgnoreCase("video/dolby-vision")) dvDecoder = true;
                         if (!mime.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_HEVC) || !hw) continue;
                         try {
                             MediaCodecInfo.CodecCapabilities caps = ci.getCapabilitiesForType(mime);
+                            hevcHw = true;
                             boolean main10 = false;
                             for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
                                 if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
@@ -238,17 +261,11 @@ public abstract class Utils {
                                     main10 = true;
                                 }
                             }
-                            boolean hasSurface = false, hasP010 = false, hasNv12 = false;
+                            if (main10) hevcMain10 = true;
                             for (int cf : caps.colorFormats) {
-                                if (cf == 0x7F000789) hasSurface = true;
-                                if (cf == 54 || cf == 0x36) hasP010 = true;
-                                if (cf == 21 || cf == 0x13 || cf == 0x7F420888) hasNv12 = true;
-                            }
-                            if (main10) {
-                                hevcMain10 = true;
-                                surface |= hasSurface;
-                                p010 |= hasP010;
-                                nv12 |= hasNv12;
+                                if (cf == 0x7F000789) surface = true;
+                                if (cf == 54 || cf == 0x36) p010 = true;
+                                if (cf == 21 || cf == 0x13 || cf == 0x7F420888) nv12 = true;
                             }
                         } catch (Throwable ignored) {
                         }
@@ -257,11 +274,11 @@ public abstract class Utils {
             } catch (Throwable e) {
                 Log.e(TAG, "profile codec scan", e);
             }
+            o.put("hevcHw", hevcHw);
             o.put("hevcMain10", hevcMain10);
             o.put("surface", surface);
             o.put("p010", p010);
             o.put("nv12", nv12);
-            o.put("dvDecoder", dvDecoder);
 
             // True HDR10 direct output capability: EGL BT.2020 PQ window
             // surface (EGL_EXT_gl_colorspace_bt2020_pq) + HDR10/HLG display.
@@ -612,5 +629,284 @@ public abstract class Utils {
             }
         }
         return out.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // HEVC 10-bit real decode probe (P0, 2026-12-24)
+    // Codec-list claims are unreliable (R9s reports main10=true but fails to
+    // decode any Main10 stream; P9 reports max=536x384 but decodes 4K 8-bit at
+    // 60fps). Probe with a tiny built-in Main10 MP4: 1080p first, then 4K only
+    // if 1080p decoded. Result is cached; unknown (timeout / asset missing)
+    // falls back to the legacy hevcMain10 claim on the Dart side.
+    // ------------------------------------------------------------------
+
+    private static final String HEVC10_PREFS_KEY = "hevc10_probe";
+    private static final int HEVC10_PROBE_VERSION = 1;
+
+    /** First hardware HEVC decoder in MediaCodecList order (same pick as FFmpeg/mpv). */
+    private static String pickHwHevcDecoder() {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo ci : list.getCodecInfos()) {
+                if (ci.isEncoder()) continue;
+                boolean hw = Build.VERSION.SDK_INT >= 29
+                        ? ci.isHardwareAccelerated()
+                        : !ci.getName().startsWith("OMX.google.") && !ci.getName().startsWith("c2.android.");
+                if (!hw) continue;
+                for (String mime : ci.getSupportedTypes()) {
+                    if (mime.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+                        return ci.getName();
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "pickHwHevcDecoder", e);
+        }
+        return null;
+    }
+
+    public static String probeHevc10Json(Context ctx, boolean force) {
+        SharedPreferences sp = null;
+        try {
+            sp = ctx.getSharedPreferences("media_kit_tier", Context.MODE_PRIVATE);
+            if (!force) {
+                String cached = sp.getString(HEVC10_PREFS_KEY, "");
+                if (cached != null && cached.length() > 0) {
+                    JSONObject c = new JSONObject(cached);
+                    if (c.optInt("v", 0) == HEVC10_PROBE_VERSION) {
+                        Log.i(TAG, "probeHevc10: cache hit " + cached);
+                        return cached;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        JSONObject o = new JSONObject();
+        try {
+            o.put("v", HEVC10_PROBE_VERSION);
+            String dec = pickHwHevcDecoder();
+            o.put("dec", dec == null ? "" : dec);
+            if (dec == null) {
+                o.put("p1080", false);
+                o.put("p4k", false);
+                o.put("state", "false");
+                o.put("k4", "fail");
+                o.put("err", "no hw hevc decoder");
+            } else {
+                long t0 = System.currentTimeMillis();
+                int r1080 = probeOne(ctx, dec, "hevc10_probe_1080.mp4", 2000);
+                int r4k = -1;
+                String state;
+                String k4;
+                if (r1080 == 0) {
+                    state = "false";
+                    k4 = "fail";
+                } else if (r1080 < 0) {
+                    state = "unknown";
+                    k4 = "unknown";
+                } else {
+                    r4k = probeOne(ctx, dec, "hevc10_probe_4k.mp4", 3000);
+                    if (r4k > 0) {
+                        state = "true";
+                        k4 = "ok";
+                    } else if (r4k == 0) {
+                        state = "1080only";
+                        k4 = "fail";
+                    } else {
+                        state = "1080only";
+                        k4 = "unknown";
+                    }
+                }
+                o.put("p1080", r1080 > 0);
+                o.put("p4k", r4k > 0);
+                o.put("state", state);
+                o.put("k4", k4);
+                o.put("ms", System.currentTimeMillis() - t0);
+            }
+        } catch (Throwable e) {
+            try {
+                o.put("v", HEVC10_PROBE_VERSION);
+                o.put("state", "unknown");
+                o.put("k4", "unknown");
+                o.put("err", String.valueOf(e));
+            } catch (Throwable ignored) {
+            }
+        }
+        String out = o.toString();
+        try {
+            if (sp != null) sp.edit().putString(HEVC10_PREFS_KEY, out).apply();
+        } catch (Throwable ignored) {
+        }
+        Log.i(TAG, "probeHevc10: " + out);
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // P3 real render benchmark: bundled 720p60 H.264 clip (8s, ~30KB)
+    // ------------------------------------------------------------------
+    private static final String BENCH_CLIP_ASSET = "bench_720p.mp4";
+
+    /** Whitelist of bundled benchmark clips (asset name only). */
+    private static final java.util.HashSet<String> BENCH_CLIPS = new java.util.HashSet<String>(
+            java.util.Arrays.asList(BENCH_CLIP_ASSET, "bench_hdr10_2160p.mp4",
+                    "bench_hdr10_2160p_50.mp4", "bench_p5_720p.mp4", "bench_p5_720p_50.mp4"));
+
+    /** Copies the benchmark clip out of the AAR assets into cacheDir; "" on failure. */
+    public static String benchmarkClipPath(Context ctx) {
+        return benchmarkClipPath(ctx, BENCH_CLIP_ASSET);
+    }
+
+    public static String benchmarkClipPath(Context ctx, String name) {
+        try {
+            if (name == null || !BENCH_CLIPS.contains(name)) {
+                Log.e(TAG, "benchmarkClipPath: unknown asset " + name);
+                return "";
+            }
+            File f = new File(ctx.getCacheDir(), name);
+            if (!f.exists() || f.length() == 0) {
+                InputStream in = null;
+                OutputStream out = null;
+                try {
+                    in = ctx.getAssets().open(name);
+                    out = new FileOutputStream(f);
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                } finally {
+                    try {
+                        if (out != null) out.close();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        if (in != null) in.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            return f.exists() && f.length() > 0 ? f.getAbsolutePath() : "";
+        } catch (Throwable e) {
+            Log.e(TAG, "benchmarkClipPath", e);
+            return "";
+        }
+    }
+
+    /** 1 = decoded >=1 frame, 0 = decoder error / no frame, -1 = timeout. */
+    private static int probeOne(final Context ctx, final String decName, final String asset, int timeoutMs) {
+        final int[] res = new int[] { -1 };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                res[0] = probeOneBlocking(ctx, decName, asset);
+            }
+        }, "hevc10-probe");
+        t.setDaemon(true);
+        t.start();
+        try {
+            t.join(timeoutMs);
+        } catch (InterruptedException ignored) {
+        }
+        if (t.isAlive()) {
+            Log.i(TAG, "probeHevc10: " + asset + " timeout " + timeoutMs + "ms");
+            return -1;
+        }
+        return res[0];
+    }
+
+    private static int probeOneBlocking(Context ctx, String decName, String asset) {
+        MediaExtractor ex = null;
+        MediaCodec codec = null;
+        try {
+            File f = new File(ctx.getCacheDir(), asset);
+            if (!f.exists() || f.length() == 0) {
+                InputStream in = null;
+                OutputStream out = null;
+                try {
+                    in = ctx.getAssets().open(asset);
+                    out = new FileOutputStream(f);
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } finally {
+                    try { if (out != null) out.close(); } catch (Throwable ignored) {}
+                    try { if (in != null) in.close(); } catch (Throwable ignored) {}
+                }
+            }
+            if (!f.exists() || f.length() == 0) {
+                Log.i(TAG, "probeHevc10: " + asset + " missing");
+                return -1;
+            }
+            ex = new MediaExtractor();
+            ex.setDataSource(f.getAbsolutePath());
+            int track = -1;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat mf = ex.getTrackFormat(i);
+                String m = mf.getString(MediaFormat.KEY_MIME);
+                if (m != null && m.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+                    track = i;
+                    break;
+                }
+            }
+            if (track < 0) return 0;
+            ex.selectTrack(track);
+            MediaFormat fmt = ex.getTrackFormat(track);
+            fmt.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC);
+            codec = MediaCodec.createByCodecName(decName);
+            codec.configure(fmt, null, null, 0);
+            codec.start();
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inputDone = false;
+            int stalls = 0;
+            long deadline = System.currentTimeMillis() + 6000;
+            while (System.currentTimeMillis() < deadline) {
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer ib = codec.getInputBuffer(inIdx);
+                        int sz = ib == null ? -1 : ex.readSampleData(ib, 0);
+                        if (sz < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            long pts = ex.getSampleTime();
+                            codec.queueInputBuffer(inIdx, 0, sz, pts, 0);
+                            ex.advance();
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 20000);
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER
+                        || outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
+                    stalls++;
+                    if (inputDone && stalls > 200) break;
+                    continue;
+                }
+                if (outIdx >= 0) {
+                    boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    int size = info.size;
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if (!eos && size > 0) return 1;
+                    if (eos) break;
+                }
+            }
+            return 0;
+        } catch (Throwable e) {
+            Log.i(TAG, "probeHevc10: " + asset + " err=" + String.valueOf(e));
+            return 0;
+        } finally {
+            try {
+                if (codec != null) {
+                    codec.stop();
+                    codec.release();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (ex != null) ex.release();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 }
